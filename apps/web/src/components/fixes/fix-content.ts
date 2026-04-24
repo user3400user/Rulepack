@@ -300,18 +300,29 @@ curl -fsSL --max-time 10 --connect-timeout 3 \\
     beforeCode: `#!/usr/bin/env bash
 set -euo pipefail
 
-# Clean up the per-session tmp dir.
-SESSION_TMP="${'$'}{CLAUDE_SESSION_TMP:-}"
+# PostToolUse hook. Parse the session id from the JSON payload on stdin
+# (real Claude Code hook contract — see /docs/en/hooks).
+payload=$(cat)
+session_id=$(jq -r '.session_id // empty' <<<"$payload")
+
+SESSION_TMP="$HOME/.claude/tmp/$session_id"
 rm -rf "$SESSION_TMP"/*`,
     afterCode: `#!/usr/bin/env bash
 set -euo pipefail
 
-SESSION_TMP="${'$'}{CLAUDE_SESSION_TMP:-}"
+payload=$(cat)
+session_id=$(jq -r '.session_id // empty' <<<"$payload")
 
-# Guard: refuse to delete unless the path is inside our expected prefix.
-[[ -n "$SESSION_TMP" ]]               || { echo "SESSION_TMP is empty" >&2; exit 2; }
-[[ "$SESSION_TMP" == "$HOME/.claude/tmp/"* ]] || { echo "refusing to clean $SESSION_TMP" >&2; exit 3; }
-[[ -d "$SESSION_TMP" ]]               || exit 0  # already gone
+# Guard: session_id must be present and safe (no slashes, no traversal).
+[[ -n "$session_id" ]]                          || { echo "no session_id on hook JSON" >&2; exit 2; }
+[[ "$session_id" =~ ^[A-Za-z0-9_-]+$ ]]         || { echo "bogus session_id" >&2; exit 2; }
+
+SESSION_TMP="$HOME/.claude/tmp/$session_id"
+
+# Absolute-prefix guard (belt-and-suspenders — trivially true above, but
+# keeps the rule obvious if someone later changes how SESSION_TMP is built).
+[[ "$SESSION_TMP" == "$HOME/.claude/tmp/"* ]]   || { echo "refusing to clean $SESSION_TMP" >&2; exit 3; }
+[[ -d "$SESSION_TMP" ]]                         || exit 0  # already gone
 
 rm -rf -- "$SESSION_TMP"`,
     fixSteps: [
@@ -1282,6 +1293,12 @@ cp ./template.json ~/.claude/state/config.json     # overwrites with no merge`,
     afterCode: `#!/usr/bin/env bash
 set -euo pipefail
 
+# SessionStart hook. Read the JSON payload from stdin (real hook contract —
+# Claude Code does not set a CLAUDE_SESSION_ID env var; session_id arrives
+# as a JSON field). See /docs/en/hooks.
+payload=$(cat)
+session_id=$(jq -r '.session_id // empty' <<<"$payload")
+
 # Idempotent: creates dir if missing, does not re-create if present.
 mkdir -p ~/.claude/state
 
@@ -1289,8 +1306,8 @@ mkdir -p ~/.claude/state
 [[ -f ~/.claude/state/config.json ]] || cp ./template.json ~/.claude/state/config.json
 
 # Log lines keyed by session id — safe to replay.
-grep -q "session=$CLAUDE_SESSION_ID" ~/.claude/session.log \\
-  || echo "session=$CLAUDE_SESSION_ID started=$(date -Iseconds)" >> ~/.claude/session.log`,
+grep -q "session=$session_id" ~/.claude/session.log \\
+  || echo "session=$session_id started=$(date -Iseconds)" >> ~/.claude/session.log`,
     fixSteps: [
       'Replace `mkdir X` with `mkdir -p X`.',
       'Replace `cp` with `[[ -f target ]] || cp` for first-time-only behavior.',
@@ -1442,9 +1459,13 @@ $ ls -l .claude/hooks/
 set -euo pipefail
 
 # Two hooks both append here — risk of interleaving.
-echo "$CLAUDE_SESSION_ID $(date)" >> ~/.claude/state/events.log`,
+session_id=$(jq -r '.session_id // empty' <<<"$(cat)")
+echo "$session_id $(date)" >> ~/.claude/state/events.log`,
     afterCode: `#!/usr/bin/env bash
 set -euo pipefail
+
+# Parse session_id from the JSON payload on stdin (hook contract).
+session_id=$(jq -r '.session_id // empty' <<<"$(cat)")
 
 LOG="$HOME/.claude/state/events.log"
 LOCK="$LOG.lock"
@@ -1452,7 +1473,7 @@ LOCK="$LOG.lock"
 # flock serializes access across processes.
 {
   flock -x 200
-  echo "$CLAUDE_SESSION_ID $(date -Iseconds)" >> "$LOG"
+  echo "$session_id $(date -Iseconds)" >> "$LOG"
 } 200>"$LOCK"`,
     fixSteps: [
       'Identify every file that more than one hook writes to.',
@@ -1736,7 +1757,7 @@ the question in $ARGUMENTS. Cite the sources it returns.
       'The fix is to enumerate every env var reference and confirm it is either set in `settings.env`, documented in `.env.example`, or exported by the shell profile.',
     ],
     detectionNote:
-      'We extract every `${VAR}` and `$VAR` reference from `.claude/` hooks and settings, then check each name against the `env` block in settings, `.env.example`, and Claude Code\'s built-in variables (e.g. `CLAUDE_PROJECT_DIR`, `CLAUDE_SESSION_ID`). Undefined names flag.',
+      'We extract every `${VAR}` and `$VAR` reference from `.claude/` hooks and settings, then check each name against the `env` block in settings, `.env.example`, and Claude Code\'s built-in variables (`CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`, `CLAUDE_ENV_FILE` — SessionStart/CwdChanged/FileChanged only — and `CLAUDE_CODE_REMOTE`). Undefined names flag.',
     codeLang: 'json',
     codeContextPath: '.claude/settings.json',
     beforeCode: `{
