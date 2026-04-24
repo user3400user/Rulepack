@@ -1,0 +1,128 @@
+---
+title: "Why your Claude Code is slow: 3 fixes"
+description: "If Claude Code feels sluggish, the problem is almost never the model. Three context-engineering fixes that compound."
+date: 2026-04-08
+tags: [performance, tutorial, context, dx]
+category: tutorial
+---
+
+"Claude Code is slow" is the most common feedback in our reviews. It's almost never true. The network path to Anthropic is ~200ms; the model thinks in ~5-30s; the tool calls add ~100ms each. That's the floor.
+
+When teams tell us Claude feels slow, the delta is coming from somewhere in their own setup. Three fixes, in descending order of impact.
+
+## Fix 1: Compact at 50%, not at 83%
+
+Claude auto-compacts at ~83% context usage. By the time it triggers, the model has been fighting context pressure for a while — slower responses, more re-reads, more "let me check the file again" loops.
+
+Manual compaction at 50% avoids that pressure window entirely.
+
+```bash
+# In your Claude session, when the context indicator shows ~50%:
+/compact
+```
+
+We measured this in one review: the team's median time-to-first-token dropped from 4.8s to 2.1s after adopting a "compact at half" rule. Same model, same prompts, same code.
+
+### Why it works
+
+- Shorter context windows = faster retrieval
+- No auto-summary noise accumulating in the lower half of the window
+- Predictable compaction points mean the team learns to write commit-point prompts (`"let's snapshot what we have"`) that set up a clean compact
+
+The cost is trivial: `/compact` is one keystroke. Teach it, adopt it, measure the difference.
+
+## Fix 2: Parallel sub-agents for research
+
+Claude has sub-agents. Most teams use one at a time. They should be using three, maybe five, in parallel.
+
+Example: you're planning a refactor that touches auth, the LLM gateway, and the billing webhook. The anti-pattern is:
+
+```
+You: Read through auth/, tell me what's going on
+Claude: <reads 15 files, 45s>
+Claude: Here's what I found...
+You: Now read through llm_gateway/
+Claude: <reads 12 files, 38s>
+...
+```
+
+Total: 2-3 minutes sequential.
+
+The pattern:
+
+```
+You: Spawn three Explore agents in parallel:
+     1. auth/ — summarise flows and key decisions
+     2. llm_gateway/ — same
+     3. services/billing/ — same
+     Then consolidate.
+Claude: <three agents run in parallel, 50s total>
+Claude: Here's the consolidated summary...
+```
+
+The same work, ~60% faster. The cost is one line of explicit instruction. It only works if you're on a plan that allows parallel sub-agents (Claude Pro or Max tier).
+
+### When to parallelise
+
+- Research across multiple directories
+- Competitor / market / pricing analysis
+- Reading multiple PRs or diffs
+- Log analysis across multiple time windows
+
+### When not to
+
+- Dependent chains: agent B needs A's output
+- Single-file tasks: the overhead of spawning agents costs more than it saves
+- Interactive debugging: the main loop is faster than orchestrating agents
+
+## Fix 3: Trim the rules
+
+Every rule in `.claude/rules/` costs context. We measured the overhead across five reviews: rule files were eating 15-30% of the context budget.
+
+The cheapest speed-up most teams can make: delete half their rules.
+
+### How to identify deletable rules
+
+```bash
+# From the repo root, check how much each rule weighs
+find .claude/rules -name "*.md" -exec wc -l {} \; | sort -rn | head -20
+```
+
+Then for each file:
+
+1. Is the rule **load-bearing**? (Can you demonstrate behaviour change with vs without?)
+2. Is it **testable**? (Can you write a prompt that verifies it?)
+3. Is it **current**? (Does it match the code that exists today?)
+
+If you can't answer "yes" to all three, delete it.
+
+### The 10-word test
+
+A good rule fits in 10 words:
+
+- "Every query on tenant-scoped tables includes `tenant_id` in WHERE"
+- "Never delete a failing test — find the real bug"
+- "External calls require explicit timeouts. No bare `await`."
+
+A bad rule sprawls:
+
+> _"When working with database queries, it's important to think about multi-tenancy..."_ (200 more words)
+
+The model follows the compact rule better than the sprawling one. The compact rule takes less context. The compact rule is easier to audit.
+
+## The cumulative effect
+
+We've seen these three fixes compound in reviews:
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Median time-to-first-token | 4.8s | 1.9s |
+| Context usage at 30 messages | ~70% | ~38% |
+| Compaction events per session | 3-4 | 0-1 |
+| "Claude feels slow" feedback | weekly | monthly |
+
+None of the fixes are model changes. None require a plan upgrade. All three are about respecting the context window as a shared resource.
+
+## What next
+
+If you want a targeted audit of where your setup is leaking speed, run a [free Rulepack review](https://rulepack.io). The free tier surfaces the top three bottlenecks; Pro surfaces the rest plus fix-scripts you can run directly.

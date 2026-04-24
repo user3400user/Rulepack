@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [],
+    "ask": [],
+    "deny": [],
+    "defaultMode": "default"
+  },
+  "env": {
+    "CLAUDE_CODE_ENABLE_TELEMETRY": "0"
+  },
+  "outputStyle": "default",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": ".claude/hooks/validate_settings.sh" }
+        ]
+      }
+    ]
+  }
+}

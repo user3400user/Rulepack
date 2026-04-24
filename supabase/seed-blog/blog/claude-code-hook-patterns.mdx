@@ -1,0 +1,154 @@
+---
+title: "5 Claude Code hook patterns that save hours"
+description: "Hooks are the quietest power feature in Claude Code. Five patterns we see working across real teams — and the pitfalls to avoid."
+date: 2026-04-22
+tags: [hooks, patterns, dx, guardrails]
+category: patterns
+featured: true
+---
+
+Teams shipping real Claude Code setups lean hard on hooks. They are the one Claude feature that turns an agent from a chatty LLM into a coworker who respects your rules — before, during, and after every tool call.
+
+Here are five patterns we see across Rulepack reviews. Each one earns back the setup cost within a week.
+
+> **Hook input contract:** every hook receives a JSON object on **stdin**, not via environment variables. The fields available depend on the event but always include `session_id`, `cwd`, `transcript_path`, `hook_event_name`. Tool-call events extend with `tool_name`, `tool_input`, and (for `PostToolUse`) `tool_response`. The examples below all read stdin once with `jq`.
+
+## 1. Pre-commit rails via PreToolUse hooks
+
+The cleanest use of `PreToolUse(Bash)` is to intercept `git commit` and short-circuit if the working tree is unsafe. No retry loops, no model back-and-forth — the hook just blocks.
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/pre_tool_use.sh
+set -euo pipefail
+
+input=$(cat)
+tool_name=$(jq -r '.tool_name' <<<"$input")
+cmd=$(jq -r '.tool_input.command // empty' <<<"$input")
+
+if [[ "$tool_name" == "Bash" && "$cmd" =~ git[[:space:]]+commit ]]; then
+  if git diff --cached | grep -E '(sk-ant-|ghp_|-----BEGIN)' >/dev/null; then
+    echo "Secret-looking string found in staged diff. Aborting." >&2
+    exit 1
+  fi
+fi
+```
+
+Exit code `1` means Claude sees the block and adapts its plan. Exit code `0` means proceed. Keep the hook under 50ms on the happy path — it runs on _every_ matched Bash call.
+
+> Rule of thumb: hooks should **decide**, not **explain**. Explanations belong in rules files.
+
+## 2. Post-edit formatters
+
+`PostToolUse(Edit|Write)` hooks let you run `prettier`, `ruff`, or `gofmt` immediately after the model writes a file. The model then reads the formatted version back on its next pass and picks up indentation conventions automatically.
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/post_tool_use.sh
+set -euo pipefail
+
+input=$(cat)
+tool_name=$(jq -r '.tool_name' <<<"$input")
+
+if [[ "$tool_name" == "Edit" || "$tool_name" == "Write" ]]; then
+  path=$(jq -r '.tool_input.file_path // empty' <<<"$input")
+  [[ -z "$path" ]] && exit 0
+  case "$path" in
+    *.ts|*.tsx|*.js) npx --yes prettier --write "$path" ;;
+    *.py)            ruff format "$path" ;;
+    *.go)            gofmt -w "$path" ;;
+  esac
+fi
+```
+
+Downstream benefit: your repo's diff log stops carrying the "format fix" noise that normally accompanies LLM edits.
+
+## 3. Session context hydration
+
+The `SessionStart` hook is the single most under-used hook in the reviews we do. Teams that _do_ use it write a `context_snapshot` script that prints current branch, deploy status, open blockers, and recent test results. The model reads that as part of its first context and stops asking "what are we working on?"
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/session_start.sh
+set -euo pipefail
+
+input=$(cat)
+cwd=$(jq -r '.cwd' <<<"$input")
+cd "$cwd" 2>/dev/null || true
+
+cat <<EOF
+Current branch: $(git branch --show-current 2>/dev/null || echo unknown)
+Open findings: $(jq -r '.open | length' .claude/state.json 2>/dev/null || echo "?")
+Last deploy: $(git log -1 --format=%ar origin/main 2>/dev/null || echo unknown)
+Tests status: $(test -f .claude/last-test-result && cat .claude/last-test-result || echo "?")
+EOF
+```
+
+The cost is a handful of lines of shell. The return is "Claude knows what you know" on turn zero.
+
+## 4. Stop-hook audit trail
+
+`Stop` hooks run when an assistant turn ends. Use one to append a JSON line to an audit log — what session, what changed, when.
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/stop.sh
+set -euo pipefail
+
+input=$(cat)
+session=$(jq -r '.session_id' <<<"$input")
+cwd=$(jq -r '.cwd' <<<"$input")
+
+cd "$cwd" 2>/dev/null || true
+
+jq -n \
+  --arg session "$session" \
+  --arg ts "$(date -Iseconds)" \
+  --arg files "$(git diff --name-only "HEAD@{1}..HEAD" 2>/dev/null | tr '\n' ',')" \
+  '{session: $session, ts: $ts, files: ($files | split(",") | map(select(. != "")))}' \
+  >> .claude/audit.jsonl
+```
+
+When something breaks two weeks later, you can reconstruct which session touched it. This is the cheapest form of observability you can bolt onto an agent.
+
+## 5. Pre-compact snapshots
+
+`PreCompact` fires before Claude summarises your conversation to free context. Writing a snapshot of the session id, current branch, and any active TODO items to a file saves you from the classic "wait, why did Claude forget we already fixed that?"
+
+```python
+#!/usr/bin/env python3
+# .claude/hooks/pre_compact.py
+import json, sys, pathlib, datetime
+
+payload = json.load(sys.stdin)
+session_id = payload.get("session_id", "unknown")
+trigger = payload.get("trigger", "manual")
+
+snapshot = {
+    "session_id": session_id,
+    "trigger": trigger,
+    "at": datetime.datetime.utcnow().isoformat() + "Z",
+}
+
+out_dir = pathlib.Path(".claude/snapshots")
+out_dir.mkdir(exist_ok=True, parents=True)
+(out_dir / f"{session_id}.json").write_text(json.dumps(snapshot, indent=2))
+```
+
+Pair this with a rule in `CLAUDE.md` that says "on session start, read the most recent snapshot in `.claude/snapshots/` and treat it as context." Cheap, resilient, model-agnostic.
+
+## Common anti-patterns
+
+We've also seen hooks that _cost_ teams time:
+
+- **Reading inputs from env vars** — most common first-week mistake. The contract is JSON on stdin, not Claude-prefixed environment variables. Hooks that try to read tool name / file path / session id from the environment will see empty strings and silently do nothing.
+- **Hooks that silently swallow errors** — `|| true` at the end of every hook masks real failures. Use `set -euo pipefail` and let failures surface.
+- **Hooks that print verbose context to stdout** — this pollutes the tool-call trace Claude sees. Send diagnostic logging to `stderr` or a file.
+- **Nested hook invocations** — one team had a `PreToolUse` hook that called `claude` again. That infinite loops fast. Keep hooks deterministic, non-recursive.
+- **No timeout** — a slow hook makes the agent feel sluggish. Wrap slow operations with `timeout 2s ...` and let them fail silently rather than blocking.
+
+## Where to go next
+
+Hooks are one of three layers of guardrails: rules (markdown in `.claude/rules/`), hooks (scripts in `.claude/hooks/`), and review (external audit). Most teams we review over-invest in rules and under-invest in hooks. The 5x leverage is in hooks — they are enforced, not suggested.
+
+If you want a specific hook pattern audited, [run a free Rulepack review](https://rulepack.io/review) and we'll point out the top three gaps in your setup.

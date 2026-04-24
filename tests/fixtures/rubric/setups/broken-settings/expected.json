@@ -1,0 +1,10 @@
+{
+  "description": "settings.json has trailing commas (invalid JSON) plus an env-var that is never defined.",
+  "expected_findings": [
+    { "check_id": "SET-01", "severity": "critical", "must_appear": true, "evidence_file": ".claude/settings.json" },
+    { "check_id": "SET-03", "severity": "medium", "must_appear": false, "evidence_file": ".claude/settings.json" }
+  ],
+  "expected_score_range": [40, 75],
+  "min_findings_total": 1,
+  "max_findings_total": 4
+}

@@ -1,0 +1,10 @@
+{
+  "description": "settings.json references env vars never defined anywhere, and settings.local.json overrides shared keys with conflicting values while not being gitignored.",
+  "expected_findings": [
+    { "check_id": "SET-03", "severity": "medium", "must_appear": true, "evidence_file": ".claude/settings.json" },
+    { "check_id": "SET-04", "severity": "medium", "must_appear": true, "evidence_file": ".claude/settings.local.json" }
+  ],
+  "expected_score_range": [65, 92],
+  "min_findings_total": 1,
+  "max_findings_total": 5
+}

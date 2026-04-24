@@ -1,0 +1,28 @@
+name: NexoFlow Separation Check
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  separation:
+    name: Ensure no NexoFlow references
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Block NexoFlow references
+        run: |
+          # D7: Rulepack must not reference NexoFlow in any form.
+          # Allowed exceptions: this workflow file itself, docs that historically mention the separation.
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | \
+             xargs grep -lE "(sidehustle/|NexoFlow|nexoflow|/vault/02-Projects/NexoFlow)" 2>/dev/null | \
+             grep -vE "(separation-check.yml|CLAUDE.md|ACTIONS.md|gut-wir-ind-vectorized-stallman.md|\.claude/rules/|\.claude/hooks/pre_push_separation_check.sh)"; then
+            echo "✗ Rulepack diff references NexoFlow paths or strings outside allowed docs."
+            exit 1
+          fi
+          echo "✓ No NexoFlow references in diff."

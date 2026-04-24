@@ -1,0 +1,12 @@
+{
+  "description": "Rule files with weak language, no discoverable trigger, and content that restates Claude Code built-in behavior.",
+  "expected_findings": [
+    { "check_id": "RUL-04", "severity": "low", "must_appear": true, "evidence_file": ".claude/rules/general.md" },
+    { "check_id": "RUL-05", "severity": "low", "must_appear": true, "evidence_file": ".claude/rules/general.md" },
+    { "check_id": "RUL-06", "severity": "low", "must_appear": true, "evidence_file": ".claude/rules/read-first.md" },
+    { "check_id": "RUL-02", "severity": "medium", "must_appear": false, "evidence_file": ".claude/rules/general.md" }
+  ],
+  "expected_score_range": [70, 92],
+  "min_findings_total": 2,
+  "max_findings_total": 6
+}

@@ -1,0 +1,559 @@
+# Rulepack Review Rubric v0.1
+# The 50 checks that define what a "good" Claude Code setup looks like.
+# Loaded as cached system prompt for the Pass-2 Sonnet call (prompt-caching).
+#
+# Each check:
+#   id            — stable identifier, referenced from findings.check_id
+#   category      — one of: security, memory, rules, commands, hooks, mcp, settings, anti_patterns
+#   severity      — critical | high | medium | low (maps to finding_severity enum)
+#   title         — one-line human summary
+#   description   — what to look for
+#   detection     — static | llm | hybrid
+#   evidence      — what the finding must cite (file_path required in all cases)
+#   fix_summary   — short fix idea (full fix_code_diff generated per-instance)
+#   references    — Anthropic docs, community patterns, related checks
+
+version: "0.1.0"
+updated_at: "2026-04-25"
+source_of_truth: "/home/el-p/projects/rulepack/packages/config/rubric.yaml"
+
+# ------------------------------------------------------------------
+# SECURITY (10 checks)
+# ------------------------------------------------------------------
+security:
+  - id: SEC-01
+    severity: critical
+    title: "Shell hook is missing `set -euo pipefail` safety preamble"
+    description: "Any .sh file in .claude/hooks/ that runs user-adjacent logic must fail fast on errors, undefined vars, and broken pipes."
+    detection: static
+    evidence:
+      required: [file_path, line_start, snippet]
+      rule: "First 20 lines of hook file do not contain `set -euo pipefail` or equivalent (set -e / set -u / set -o pipefail)."
+    fix_summary: "Add `set -euo pipefail` as the first executable line after the shebang."
+    references: ["https://mywiki.wooledge.org/BashPitfalls"]
+
+  - id: SEC-02
+    severity: critical
+    title: "Hook uses `eval`, `exec`, or unquoted command substitution on user input"
+    description: "Executes arbitrary code derived from user-controlled values. Common vector for command injection."
+    detection: static
+    evidence:
+      required: [file_path, line_start, snippet]
+      rule: "Regex match: `eval\\s+\\$|exec\\s+\\$|\\`[^\\`]*\\$[^\\`]*\\`|\\$\\(([^)]*\\$[^)]*)\\)` inside hook scripts."
+    fix_summary: "Replace with explicit switch/case or pre-validated allowlist of commands."
+
+  - id: SEC-03
+    severity: high
+    title: "Hook runs without timeout on external call"
+    description: "curl/wget/git clone without --max-time or equivalent can hang the session indefinitely."
+    detection: static
+    evidence:
+      required: [file_path, line_start, snippet]
+      rule: "`curl`, `wget`, or `git clone` invocation without `--max-time|--connect-timeout|--timeout` flag."
+    fix_summary: "Add `--max-time 30` to curl/wget, or wrap with `timeout 30 git ...`."
+
+  - id: SEC-04
+    severity: critical
+    title: "Plaintext secret or API key in rules, commands, or settings"
+    description: "Hardcoded tokens, passwords, or keys found in .claude/ files. Even in private repos these often leak via shares/screenshots."
+    detection: hybrid
+    evidence:
+      required: [file_path, line_start, snippet]
+      rule: "Regex match against common secret patterns (sk-..., ghp_..., AWS AKIA..., 40+ char base64 near `token|key|secret|password|api`)."
+    fix_summary: "Move to .env or secret manager. Reference via environment variables in rules/commands."
+
+  - id: SEC-05
+    severity: high
+    title: "MCP server config lacks authentication or uses obvious defaults"
+    description: "Remote MCP server referenced without auth header or with placeholder credentials."
+    detection: hybrid
+    evidence:
+      required: [file_path, snippet]
+      rule: "settings.json mcpServers entry with HTTP URL and no Authorization/Bearer header, or placeholder values like 'YOUR_TOKEN'."
+    fix_summary: "Add Bearer token from env var, or restrict to local stdio transport."
+
+  - id: SEC-06
+    severity: critical
+    title: "`dangerouslyDisableSandbox` is enabled"
+    description: "This flag removes Claude Code's built-in sandbox. Only acceptable in isolated CI runners — never in dev machines."
+    detection: static
+    evidence:
+      required: [file_path, line_start, snippet]
+      rule: "settings.json contains `\"dangerouslyDisableSandbox\": true`."
+    fix_summary: "Remove the flag or set to false. Investigate why it was enabled."
+
+  - id: SEC-07
+    severity: high
+    title: "Command or hook contains `rm -rf` with variable path without guard"
+    description: "Destructive deletion with interpolated path and no absolute-path check will eventually delete the wrong thing."
+    detection: static
+    evidence:
+      required: [file_path, line_start, snippet]
+      rule: "Regex: `rm\\s+-[rRf]+\\s+[\"']?\\$` without preceding path-validation."
+    fix_summary: "Add guard: `[[ \"$TARGET\" == /absolute/prefix/* ]] || exit 1` before rm."
+
+  - id: SEC-08
+    severity: medium
+    title: "Pre-tool-use hook makes network call"
+    description: "PreToolUse hooks that contact external services can leak user intent or code context before the user's tool ever runs."
+    detection: static
+    evidence:
+      required: [file_path, line_start, snippet]
+      rule: "curl/wget/fetch/nc invocation inside pre_tool_use.* hook."
+    fix_summary: "Move network calls to PostToolUse or a scheduled job."
+
+  - id: SEC-09
+    severity: medium
+    title: "Credentials in settings.json env block"
+    description: "settings.json env.VAR = 'sk-...' style — not a runtime secret, just a committed plaintext value."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "settings.json `env` key with values matching secret regex (see SEC-04)."
+    fix_summary: "Reference via shell env at process start; don't bake into settings."
+
+  - id: SEC-10
+    severity: high
+    title: "Hook writes to protected paths without explicit opt-in"
+    description: "Hooks writing to ~/.ssh, /etc, ~/.aws, or similar without user prompt is a major escalation path."
+    detection: static
+    evidence:
+      required: [file_path, line_start, snippet]
+      rule: "Write redirect (`>`, `>>`, `tee`) targeting paths in /etc, ~/.ssh, ~/.aws, ~/.gnupg."
+    fix_summary: "Relocate writes to .claude/state/ or refuse without confirmation."
+
+# ------------------------------------------------------------------
+# MEMORY (6 checks)
+# ------------------------------------------------------------------
+memory:
+  - id: MEM-01
+    severity: medium
+    title: "CLAUDE.md exceeds 10KB — likely bloated"
+    description: "Large CLAUDE.md wastes context budget on every turn. Split into rules/ or memory/."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "Byte count of CLAUDE.md > 10_240."
+    fix_summary: "Extract stable sections into .claude/rules/*.md; keep CLAUDE.md as a navigable index."
+
+  - id: MEM-02
+    severity: low
+    title: "Learned Mistakes log exceeds 30 entries"
+    description: "Unbounded growth drifts signal into noise."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "Count of list items under a heading matching '/learned.mistake/i' > 30."
+    fix_summary: "Prune oldest non-critical entries. Keep the top 30 with highest recurrence."
+
+  - id: MEM-03
+    severity: medium
+    title: "Memory file not updated in >14 days"
+    description: "Stale memory misleads the model with outdated facts."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "Git `last-modified` of memory/*.md older than 14 days AND marked `status: active`."
+    fix_summary: "Review + update or archive."
+
+  - id: MEM-04
+    severity: low
+    title: "Content duplicated between CLAUDE.md and rules/"
+    description: "Same guidance in two places causes drift and dilutes authority."
+    detection: llm
+    evidence:
+      required: [file_path, snippet]
+      rule: "LLM judge finds >=200 chars of near-duplicate text between CLAUDE.md and any rules/*.md."
+    fix_summary: "Keep authoritative copy in rules/; reference from CLAUDE.md via path only."
+
+  - id: MEM-05
+    severity: medium
+    title: "No session archival or handoff strategy"
+    description: "Anti-vibe-coding foundation: sessions should produce durable state (docs, memory updates)."
+    detection: hybrid
+    evidence:
+      required: [file_path]
+      rule: "No session-end command and no /docs/SESSIONS/ or equivalent archive directory."
+    fix_summary: "Add a session-end slash command that writes a session summary and auto-updates memory."
+
+  - id: MEM-06
+    severity: low
+    title: "Memory file missing YAML frontmatter"
+    description: "Frontmatter (name, description, type) lets Claude triage which memory to load."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "memory/*.md first line is not `---`."
+    fix_summary: "Add frontmatter with at least {name, description, type}."
+
+# ------------------------------------------------------------------
+# RULES QUALITY (8 checks)
+# ------------------------------------------------------------------
+rules:
+  - id: RUL-01
+    severity: medium
+    title: "Rule file exceeds 300 lines — hard to enforce"
+    description: "Long rule files conflate concerns. Split by topic."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "rules/*.md line count > 300."
+    fix_summary: "Split into topic-specific files (e.g. backend/security.md + backend/async.md)."
+
+  - id: RUL-02
+    severity: medium
+    title: "Rule has no concrete example"
+    description: "Abstract guidance without a code example is weak — the model can pattern-match only from the example."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "Rule file has <1 fenced code block."
+    fix_summary: "Add at least one before/after example per rule."
+
+  - id: RUL-03
+    severity: high
+    title: "Two rules contradict each other"
+    description: "Conflicting guidance produces arbitrary behavior."
+    detection: llm
+    evidence:
+      required: [file_path, snippet]
+      rule: "LLM judge identifies direct contradiction between two rules."
+    fix_summary: "Resolve conflict; mark the superseded rule as deprecated."
+
+  - id: RUL-04
+    severity: low
+    title: "Rule lacks a trigger condition"
+    description: "When does this rule apply? Without a trigger the model may apply it everywhere or nowhere."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "LLM judge: rule body is generic advice without 'when/if/applies to'."
+    fix_summary: "Add a 'Applies to:' section or 'When:' trigger."
+
+  - id: RUL-05
+    severity: low
+    title: "Rule uses weak language ('should', 'try to') where an imperative is needed"
+    description: "Anthropic's guidance-following is stronger on imperative wording."
+    detection: llm
+    evidence:
+      required: [file_path, snippet]
+      rule: "Load-bearing guidance uses 'should' / 'try to' / 'prefer' instead of 'must' / 'do' / 'never'."
+    fix_summary: "Tighten language for critical guidance. Keep 'should' for aesthetic preferences."
+
+  - id: RUL-06
+    severity: low
+    title: "Rule duplicates Claude Code built-in behavior"
+    description: "E.g. 'always read a file before editing' is already built in."
+    detection: llm
+    evidence:
+      required: [file_path, snippet]
+      rule: "LLM judge: rule restates documented built-in behavior."
+    fix_summary: "Remove or upgrade the rule with a project-specific twist."
+
+  - id: RUL-07
+    severity: low
+    title: "Rule has no anti-pattern section"
+    description: "The easiest way to teach is to contrast with what NOT to do."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "Rule body has 'good/correct/do' examples but no 'bad/wrong/avoid' section."
+    fix_summary: "Add an anti-pattern example."
+
+  - id: RUL-08
+    severity: medium
+    title: "Circular rule references"
+    description: "rule-A says 'see rule-B'; rule-B says 'see rule-A'. Dead-end navigation."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "Cycle detected in rule cross-references."
+    fix_summary: "Consolidate into one canonical rule."
+
+# ------------------------------------------------------------------
+# COMMANDS (6 checks)
+# ------------------------------------------------------------------
+commands:
+  - id: CMD-01
+    severity: low
+    title: "Command file lacks frontmatter description"
+    description: "Without description the command is effectively invisible in /help."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "commands/*.md has no YAML frontmatter with `description` key."
+    fix_summary: "Add frontmatter with name, description, and argument syntax."
+
+  - id: CMD-02
+    severity: low
+    title: "Command documentation has no argument examples"
+    description: "Users can't discover valid invocations without examples."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "Command body has no example invocation."
+    fix_summary: "Add an 'Examples:' section with 2-3 real invocations."
+
+  - id: CMD-03
+    severity: medium
+    title: "Command name collides with a Claude Code built-in"
+    description: "Custom `/help`, `/clear`, `/model`, `/compact`, `/agents`, `/init`, `/review` override built-ins in surprising ways."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "commands/*.md filename (minus extension) matches a built-in command from the Claude Code docs."
+    fix_summary: "Rename the command to something project-specific."
+
+  - id: CMD-04
+    severity: low
+    title: "Command has no output-format specification"
+    description: "Unstructured output makes chaining impossible."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "LLM judge: command body does not describe expected output shape."
+    fix_summary: "Add 'Output:' section describing format."
+
+  - id: CMD-05
+    severity: medium
+    title: "Command invokes an undocumented or unresolvable skill"
+    description: "Dead reference to a skill that no longer exists."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "Command references a skill name that is not listed in available-skills nor a recognized built-in."
+    fix_summary: "Remove the reference or document the skill."
+
+  - id: CMD-06
+    severity: medium
+    title: "Command file exceeds 500 lines"
+    description: "Commands should be directives, not manuals. Long command files indicate misplaced logic."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "commands/*.md line count > 500."
+    fix_summary: "Extract into rules/ or a helper script; keep the command short and direct."
+
+# ------------------------------------------------------------------
+# HOOKS (8 checks)
+# ------------------------------------------------------------------
+hooks:
+  - id: HOK-01
+    severity: medium
+    title: "Hook does not handle non-zero exit codes meaningfully"
+    description: "Errors silently swallowed — failures go undetected."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "Hook body has exit 0 unconditionally, or redirects stderr to /dev/null without logging."
+    fix_summary: "Let errors propagate, log to stderr with context."
+
+  - id: HOK-02
+    severity: high
+    title: "Hook blocks longer than 5s without timeout"
+    description: "Blocks the session. User experience degrades fast."
+    detection: hybrid
+    evidence:
+      required: [file_path]
+      rule: "Hook contains network call or heavy computation without timeout wrapper."
+    fix_summary: "Wrap long calls with `timeout 5s …` or move to background with PID tracking."
+
+  - id: HOK-03
+    severity: medium
+    title: "Hook is not idempotent"
+    description: "Running the hook twice produces different state. Replay / retry will break things."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "LLM judge: hook appends without deduplicating, or creates resources without check-first pattern."
+    fix_summary: "Use mkdir -p, upserts, and check-first semantics."
+
+  - id: HOK-04
+    severity: low
+    title: "Hook has no logging"
+    description: "When hooks fire silently, debugging is guesswork."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "Hook body has no echo/logger/tee to stderr or log file."
+    fix_summary: "Log hook name, timestamp, and key inputs to stderr at minimum."
+
+  - id: HOK-05
+    severity: medium
+    title: "Wrong hook event type chosen"
+    description: "PostToolUse used where Stop belongs; PreCompact missing; SessionStart used as cron."
+    detection: llm
+    evidence:
+      required: [file_path, snippet]
+      rule: "LLM judge with hook docs: event type mismatch with hook intent."
+    fix_summary: "Remap to the correct event per Claude Code hook reference."
+
+  - id: HOK-06
+    severity: low
+    title: "Hook writes errors to stdout instead of stderr"
+    description: "Mixes normal output with errors. Makes piping dangerous."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "Hook emits 'ERROR:' or 'FATAL:' via stdout (no >&2 redirect)."
+    fix_summary: "Use `echo \"...\" >&2` for errors."
+
+  - id: HOK-07
+    severity: medium
+    title: "Hook script is not executable"
+    description: "Claude Code cannot invoke a hook that lacks the execute bit."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "Hook file (.sh) has no owner execute permission (0100 bit)."
+    fix_summary: "chmod +x the hook."
+
+  - id: HOK-08
+    severity: medium
+    title: "Concurrent hooks race on the same file"
+    description: "Two hooks writing to the same state file without locking produces corruption."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "LLM judge: two hooks write to identical path without flock or atomic-rename."
+    fix_summary: "Use flock, or write-tmp-then-rename pattern."
+
+# ------------------------------------------------------------------
+# MCP CONFIG (5 checks)
+# ------------------------------------------------------------------
+mcp:
+  - id: MCP-01
+    severity: low
+    title: "Deprecated transport"
+    description: "Old transport spellings cause silent disablement after Claude Code updates."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "mcpServers entry uses transport names that changed in 2025-2026 releases."
+    fix_summary: "Update to current transport name per MCP docs."
+
+  - id: MCP-02
+    severity: medium
+    title: "MCP server config has no timeout"
+    description: "A hanging MCP server blocks the entire tool-call. Timeout is not optional."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "mcpServers.<name>.timeout is missing or > 60000 ms."
+    fix_summary: "Set `timeout: 30000` (or lower) per server."
+
+  - id: MCP-03
+    severity: medium
+    title: "No graceful handling for MCP server-down"
+    description: "Dependency on an MCP server that is sometimes unreachable without fallback."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "MCP reference in rules/commands with no conditional/fallback language."
+    fix_summary: "Add 'if MCP fails, do X' instruction in the referencing rule/command."
+
+  - id: MCP-04
+    severity: medium
+    title: "Tool-name collision between two MCP servers"
+    description: "Two servers exposing same tool name makes invocation ambiguous."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "Two entries in mcpServers expose overlapping tool names (requires server introspection or explicit config)."
+    fix_summary: "Rename one tool, or drop the duplicate."
+
+  - id: MCP-05
+    severity: medium
+    title: "Local MCP server uses hardcoded absolute paths"
+    description: "Paths like /Users/foo/... will break on any other machine."
+    detection: static
+    evidence:
+      required: [file_path, line_start, snippet]
+      rule: "mcpServers.<name>.args contains absolute path matching /Users/, /home/, C:\\."
+    fix_summary: "Use $CLAUDE_PROJECT_DIR / relative paths / env var expansion."
+
+# ------------------------------------------------------------------
+# SETTINGS SCHEMA (4 checks)
+# ------------------------------------------------------------------
+settings:
+  - id: SET-01
+    severity: critical
+    title: "settings.json is not valid JSON"
+    description: "Claude Code ignores settings entirely on parse failure — all custom config silently dead."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "JSON.parse throws on .claude/settings.json or .claude/settings.local.json."
+    fix_summary: "Fix syntax. Use jsonlint during editing."
+
+  - id: SET-02
+    severity: low
+    title: "Unknown key in settings.json"
+    description: "Typos like `hookss` or `mcp_servers` are ignored — silent no-op."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "Top-level key not in the Claude Code settings.json schema."
+    fix_summary: "Check docs; correct the typo or remove the key."
+
+  - id: SET-03
+    severity: medium
+    title: "env-var reference is not defined"
+    description: "Hooks/rules reference $FOO that's never set. Silent failure."
+    detection: static
+    evidence:
+      required: [file_path, snippet]
+      rule: "Reference to $VAR in hooks/settings with VAR not defined in settings.env, .env.example, or shell profile."
+    fix_summary: "Add VAR to settings.env or .env.example with documented purpose."
+
+  - id: SET-04
+    severity: medium
+    title: "Local-settings override conflict"
+    description: "settings.local.json overrides shared settings.json — intended for the developer, but accidentally committed can break CI."
+    detection: static
+    evidence:
+      required: [file_path]
+      rule: "settings.local.json exists AND is not listed in .gitignore."
+    fix_summary: "Add settings.local.json to .gitignore."
+
+# ------------------------------------------------------------------
+# ANTI-PATTERNS (3 checks)
+# ------------------------------------------------------------------
+anti_patterns:
+  - id: AP-01
+    severity: high
+    title: "Vibe-coding indicators in git history or setup"
+    description: "Signs that tests were deleted to make them pass, commits are messages like 'fix', or sessions leave undocumented drift."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "LLM judge: CLAUDE.md/rules do not forbid test-deletion, or commit-style rules are absent."
+    fix_summary: "Add explicit 'never delete tests to make them pass' rule. Require descriptive commit messages."
+    references:
+      - "https://www.conventionalcommits.org/en/v1.0.0/"
+      - "https://martinfowler.com/bliki/TestPyramid.html"
+
+  - id: AP-02
+    severity: low
+    title: "No parallel-agent strategy defined"
+    description: "Sequential agent usage wastes throughput for tasks that could fan out — research across multiple sources, independent file searches, parallel reviews."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "No rule explains when to use parallel agents vs sequential."
+    fix_summary: "Add a workflow rule covering parallel-by-default for independent research/review tasks."
+    references:
+      - "https://docs.claude.com/en/docs/claude-code/sub-agents"
+
+  - id: AP-03
+    severity: low
+    title: "Model routing is not specified"
+    description: "Using one model tier for everything is wasteful on cost and slow on simple tasks. Heavy reasoning work belongs on the strongest model; routine syntax checks belong on the fastest."
+    detection: llm
+    evidence:
+      required: [file_path]
+      rule: "No rule maps task complexity (ultra/high/medium/low) to model tier."
+    fix_summary: "Add a model-routing rule with concrete task->tier mapping."
+    references:
+      - "https://docs.claude.com/en/docs/about-claude/models/overview"
+      - "https://docs.claude.com/en/docs/about-claude/models/choosing-a-model"

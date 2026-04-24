@@ -1,0 +1,12 @@
+{
+  "description": "Security issues distinct from broken-security: unguarded rm -rf on variable path, PreToolUse hook making a network call, and credentials baked into settings.json env block.",
+  "expected_findings": [
+    { "check_id": "SEC-07", "severity": "high", "must_appear": true, "evidence_file": ".claude/hooks/cleanup_cache.sh" },
+    { "check_id": "SEC-08", "severity": "medium", "must_appear": true, "evidence_file": ".claude/hooks/pre_edit_notify.sh" },
+    { "check_id": "SEC-09", "severity": "medium", "must_appear": true, "evidence_file": ".claude/settings.json" },
+    { "check_id": "HOK-02", "severity": "high", "must_appear": false, "evidence_file": ".claude/hooks/pre_edit_notify.sh" }
+  ],
+  "expected_score_range": [40, 75],
+  "min_findings_total": 3,
+  "max_findings_total": 8
+}

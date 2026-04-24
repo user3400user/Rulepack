@@ -1,0 +1,15 @@
+id: hok-stop-audit-trail
+title: Stop hook that appends a JSONL audit line per turn
+category: hooks
+skill_level: beginner
+stack_tags:
+  - agnostic
+addresses_checks:
+  - HOK-04
+current_version: 1.0.0
+description: >
+  A `Stop` hook that appends one JSON line per turn to `.claude/audit.jsonl`,
+  capturing session_id, timestamp, current git branch, and the files changed
+  since the last commit. Tiny, local-only, grep-friendly. Uses the real
+  Claude Code hook contract — reads the payload from stdin, does not rely
+  on any `CLAUDE_*` env vars.

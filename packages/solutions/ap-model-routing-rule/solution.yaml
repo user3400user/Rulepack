@@ -1,0 +1,17 @@
+id: ap-model-routing-rule
+title: Model routing rule (Opus/Sonnet/Haiku) and /model-check command
+category: anti_patterns
+skill_level: intermediate
+stack_tags:
+  - agnostic
+addresses_checks:
+  - AP-03
+current_version: 1.0.0
+description: >
+  A rule file at `.claude/rules/model-routing.md` that codifies which Claude
+  model to use for which task shape — Opus for strategic / multi-step
+  reasoning, Sonnet for routine implementation, Haiku for fast / shallow
+  passes — using the current model IDs published on
+  `platform.claude.com/docs/en/about-claude/models/overview`. Pairs with a
+  `/model-check` slash command that forces Claude to justify which model it
+  would use for the current task before starting. No invented model strings.

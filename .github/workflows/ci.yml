@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Lint · Typecheck · Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'pnpm'
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate config (yaml)
+        run: ./scripts/validate-config.sh
+
+      - name: Typecheck
+        run: pnpm -r typecheck
+
+      - name: Lint (web)
+        run: pnpm --filter @rulepack/web lint
+        continue-on-error: false
+
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Test
+        run: pnpm -r test
+        env:
+          ANTHROPIC_API_KEY: sk-ant-test-key-not-real
+          OPENAI_API_KEY: sk-test-not-real
+          NEXT_PUBLIC_SUPABASE_URL: http://localhost:54321
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ey-fake
+          SUPABASE_SERVICE_ROLE_KEY: ey-fake-service
+
+  build:
+    name: Build (web)
+    runs-on: ubuntu-latest
+    needs: quality
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'pnpm'
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web
+        run: pnpm --filter @rulepack/web build
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: http://localhost:54321
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ey-fake
+          NEXT_PUBLIC_SITE_URL: https://rulepack.io
+          NEXT_PUBLIC_PLAUSIBLE_DOMAIN: rulepack.io

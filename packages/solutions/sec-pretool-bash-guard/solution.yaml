@@ -1,0 +1,16 @@
+id: sec-pretool-bash-guard
+title: PreToolUse Bash guard for destructive commands
+category: security
+skill_level: intermediate
+stack_tags:
+  - agnostic
+addresses_checks:
+  - SEC-02
+  - SEC-07
+current_version: 1.0.0
+description: >
+  Blocks dangerous Bash invocations before Claude Code can run them. Pattern-matches on
+  `rm -rf` with variable paths, `curl ... | sh`/`bash` pipes, `sudo`, and `chmod 777`.
+  Exits non-zero to abort the tool call; writes a one-line reason to stderr that the
+  agent sees. Reads the hook payload from stdin (JSON) as per the real Claude Code
+  contract — does not rely on any `CLAUDE_*` env vars.

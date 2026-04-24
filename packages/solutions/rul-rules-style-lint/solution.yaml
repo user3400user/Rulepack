@@ -1,0 +1,19 @@
+id: rul-rules-style-lint
+title: PostToolUse(Edit) linter for .claude/rules/*.md length and weak language
+category: rules
+skill_level: beginner
+stack_tags:
+  - agnostic
+addresses_checks:
+  - RUL-01
+  - RUL-05
+current_version: 1.0.0
+description: >
+  A shell script that lints `.claude/rules/*.md` files for two failure modes
+  that reliably erode rule quality over time: files that grow past 300 lines
+  (RUL-01), and weak-language markers like "should", "try to", "maybe",
+  "if possible" (RUL-05). Wired as a PostToolUse(Edit) hook that warns on
+  stderr but never blocks — PostToolUse is observational, not a gate. Ships
+  with an example "good" rule file so authors can see the target style.
+  Reads the hook payload from stdin as JSON per the real Claude Code contract
+  — does not rely on any `CLAUDE_*` env vars.

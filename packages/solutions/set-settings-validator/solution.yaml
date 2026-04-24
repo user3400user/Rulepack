@@ -1,0 +1,18 @@
+id: set-settings-validator
+title: SessionStart hook that validates .claude/settings.json
+category: settings
+skill_level: beginner
+stack_tags:
+  - agnostic
+addresses_checks:
+  - SET-01
+  - SET-02
+current_version: 1.0.1
+description: >
+  A SessionStart hook that parses `.claude/settings.json` with `jq` and checks
+  that every top-level key is in a documented allowlist. If the file is missing
+  it is tolerated; if the file is malformed or contains unknown keys the hook
+  exits 2 and surfaces a one-line reason on stderr so Claude Code can show it
+  to the user. Reads the hook payload from stdin as JSON per the real Claude
+  Code contract — does not rely on any `CLAUDE_*` env vars. Ships with a
+  `.claude/settings.example.json` skeleton that uses only documented keys.

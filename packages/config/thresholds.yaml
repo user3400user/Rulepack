@@ -1,0 +1,142 @@
+# Rulepack Thresholds · 2026-04-25
+# Hot-reloadable configuration for confidence gates, rate limits, cost caps.
+# Load via packages/config/src/thresholds.ts into typed object.
+
+version: "0.1.0"
+
+# ------------------------------------------------------------------
+# Content-Pipeline Confidence Gates (Approval Router)
+# ------------------------------------------------------------------
+confidence:
+  auto_publish_min: 0.85     # >= 0.85 → auto-publish to scheduled slot
+  manual_review_min: 0.55    # 0.55-0.85 → approval queue
+  discard_threshold: 0.55    # < 0.55 → auto-discard
+
+  # Phase-0 hard-rule: everything to manual-review for first N assets
+  force_manual_first_n: 50
+  force_manual_until_date: "2026-07-01"  # even after N, keep hard review until post-launch
+
+  weights:
+    anonymization_pass: 0.30
+    content_coherence: 0.25
+    template_historical_performance: 0.20
+    format_heuristic: 0.15
+    regex_leak_scan: 0.10
+
+# ------------------------------------------------------------------
+# Finding Filters
+# ------------------------------------------------------------------
+findings:
+  min_confidence_to_surface: 0.60
+  max_total_findings: 12     # psychologically optimal ceiling
+  min_total_findings: 5      # below this, review is "too clean" → likely a false-negative
+  top3_selection:
+    required_severity_mix: ["critical", "high"]  # top3 must be at least high severity
+    actionability_min: 0.70
+
+# ------------------------------------------------------------------
+# Rate Limits
+# ------------------------------------------------------------------
+rate_limits:
+  review:
+    anonymous_per_day_per_ip: 5
+    authenticated_per_day: 20
+    pro_per_day: -1          # unlimited
+    turnstile_trigger_after: 2
+
+  waitlist:
+    per_hour_per_ip: 3
+    per_day_per_ip: 10
+
+  content_generation:
+    max_concurrent_generators: 3
+    max_generations_per_hour_per_brand: 20
+
+# ------------------------------------------------------------------
+# Cost Guardrails
+# ------------------------------------------------------------------
+cost_caps:
+  anthropic:
+    daily_usd: 100
+    monthly_usd: 500
+    per_review_usd: 0.50     # hard-cap per single review (normally 0.15-0.20)
+
+  openai:
+    daily_usd: 20
+    monthly_usd: 100
+
+  elevenlabs:
+    monthly_usd: 30          # Creator plan buffer
+
+  submagic:
+    monthly_videos: 95       # under 100 cap to avoid overage
+
+# ------------------------------------------------------------------
+# Pipeline Health Gates
+# ------------------------------------------------------------------
+pipeline_health:
+  weekly_failure_rate_auto_pause: 0.30   # >30% failed jobs in a week → auto-pause content.extract
+  worker_hard_timeout_minutes: 15
+  max_retries_per_worker: 0              # failed jobs do NOT retry (prevents cost spiral)
+
+# ------------------------------------------------------------------
+# Data Retention (DSGVO / FADP)
+# ------------------------------------------------------------------
+retention:
+  uploaded_code_days: 7
+  review_artifacts_days: 30
+  anonymous_ip_hash_days: 30
+  publishing_jobs_days: 365
+  metrics_raw_days: 90
+
+# ------------------------------------------------------------------
+# Cold-Start Thresholds (Kill-Gate Metrics mirror)
+# ------------------------------------------------------------------
+gates:
+  g0_pre_sell:
+    deadline: "2026-05-08"
+    pre_orders_min: 3
+    waitlist_min: 100
+    best_short_views_min: 1000
+    pass_policy: "any_of"    # at least one metric passes
+
+  g_acc:
+    deadline: "2026-05-29"
+    rubric_tpr_min: 0.70
+    pass_policy: "all_of"
+
+  g_pay:
+    deadline: "2026-06-26"
+    install_success_rate_min: 0.66  # 2 of 3 test installs
+    pass_policy: "all_of"
+
+  g1_launch:
+    deadline: "2026-07-17"
+    kit_sales_min: 5
+    email_signups_min: 500
+    content_assets_min: 30
+    best_video_views_min: 3000       # D8-adjusted (was 5000)
+    pass_policy: "all_of"
+
+  g2_pmf:
+    deadline: "2026-10-17"
+    paying_users_min: 20
+    yt_shorts_subs_min: 500          # D8-adjusted (was 1000)
+    video_attribution_sales_min: 3
+    pass_policy: "all_of"
+
+  g3_revenue:
+    deadline: "2027-01-16"
+    mrr_chf_min: 2000
+    churn_monthly_max: 0.10
+    organic_reach_monthly_min: 3000  # D8-adjusted
+    pipeline_sales_monthly_min: 3
+    pass_policy: "all_of"
+
+# ------------------------------------------------------------------
+# Meta-Angle Flip (D10)
+# ------------------------------------------------------------------
+meta_angle:
+  enabled_until_paying_customers: 3
+  meta_content_ratio: 0.30   # 30% of published assets can be meta
+  auto_flip_on_trigger: true

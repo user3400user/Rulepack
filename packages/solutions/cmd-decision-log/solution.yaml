@@ -1,0 +1,15 @@
+id: cmd-decision-log
+title: /decision-log slash command for ADR-style notes
+category: commands
+skill_level: beginner
+stack_tags:
+  - agnostic
+addresses_checks:
+  - CMD-04
+current_version: 1.0.0
+description: >
+  A `/decision-log` slash command that asks Claude to capture the current
+  decision as an ADR-style Markdown file under `docs/decisions/`, using a
+  frontmatter template (status, date, deciders, context, decision,
+  consequences). The matching `_template.md` ships alongside and is copied
+  into place only if missing.

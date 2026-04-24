@@ -1,0 +1,18 @@
+id: ap-parallel-agent-playbook
+title: Parallel sub-agent playbook rule and /parallel slash command
+category: anti_patterns
+skill_level: beginner
+stack_tags:
+  - agnostic
+addresses_checks:
+  - AP-02
+current_version: 1.0.0
+description: >
+  A rule file at `.claude/rules/parallel-agents.md` that documents when and
+  how to fan out work across multiple sub-agents via the Task tool, with
+  concrete scenarios (feature planning, bug diagnosis, competitive analysis).
+  Pairs with a `/parallel` slash command that prompts Claude to list the
+  parallelisable branches for the current task before it starts single-
+  threading through them. References only real sub-agent categories
+  (`general-purpose` and the role descriptions Claude Code surfaces); does
+  not invent sub-agent type strings.

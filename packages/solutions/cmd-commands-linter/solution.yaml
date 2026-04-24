@@ -1,0 +1,21 @@
+id: cmd-commands-linter
+title: Lint .claude/commands/*.md for frontmatter, usage, and name collisions
+category: commands
+skill_level: beginner
+stack_tags:
+  - agnostic
+addresses_checks:
+  - CMD-01
+  - CMD-02
+  - CMD-03
+current_version: 1.0.0
+description: >
+  A standalone `lint_commands.sh` that lints every `.claude/commands/*.md`
+  file for three quality failures: CMD-01 missing or empty `description:`
+  frontmatter, CMD-02 no `## Arguments` / `## Usage` section with an
+  example code block, and CMD-03 filename collides with a Claude Code
+  built-in slash command (`/help`, `/clear`, `/model`, `/compact`,
+  `/agents`, `/init`, `/review`, `/cost`, `/status`, `/memory`, `/usage`,
+  `/stats`, `/mcp`, `/effort`, `/login`, `/logout`, plus other built-ins
+  verified against the live docs). Exits 1 on any violation, 0 when clean.
+  Pure CI/lint script — no hook.

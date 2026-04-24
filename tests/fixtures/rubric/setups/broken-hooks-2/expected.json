@@ -1,0 +1,11 @@
+{
+  "description": "PostToolUse-shaped hook is registered under PreToolUse (event mismatch), a hook prints ERROR/FATAL to stdout instead of stderr, and two hooks both append to .claude/audit.log without file locking.",
+  "expected_findings": [
+    { "check_id": "HOK-05", "severity": "medium", "must_appear": true, "evidence_file": ".claude/hooks/wrong_event.sh" },
+    { "check_id": "HOK-06", "severity": "low", "must_appear": true, "evidence_file": ".claude/hooks/stdout_error.sh" },
+    { "check_id": "HOK-08", "severity": "medium", "must_appear": true, "evidence_file": ".claude/hooks/racy_writer_a.sh" }
+  ],
+  "expected_score_range": [55, 88],
+  "min_findings_total": 2,
+  "max_findings_total": 7
+}

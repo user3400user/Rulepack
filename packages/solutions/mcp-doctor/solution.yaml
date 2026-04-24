@@ -1,0 +1,16 @@
+id: mcp-doctor
+title: /mcp-doctor slash command for MCP config triage
+category: mcp
+skill_level: intermediate
+stack_tags:
+  - agnostic
+addresses_checks:
+  - MCP-02
+current_version: 1.0.0
+description: >
+  A `/mcp-doctor` slash command and backing shell script that runs
+  `claude mcp list`, validates that `.mcp.json` parses, and surfaces
+  `MCP_TIMEOUT` as the canonical startup-timeout knob (the only MCP
+  timeout env var that actually exists in Claude Code). Tool-name
+  collision detection (MCP-04) requires per-server tool introspection
+  and is not in scope for this v1 — see roadmap in README.

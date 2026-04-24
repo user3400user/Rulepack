@@ -1,0 +1,342 @@
+---
+title: "The Claude Code hooks cheatsheet"
+description: "The most-used hook events in one page — when each fires, the JSON-on-stdin contract you read inputs from, the patterns that work, and the gotchas that waste a week."
+date: "2026-04-24"
+tags: ["hooks", "tutorial", "lifecycle"]
+category: tutorial
+featured: false
+---
+
+Hooks are the single highest-leverage customisation in Claude Code, and the docs scatter their behaviour across multiple events. This post collapses the reference into one page — the events you'll actually wire most of the time, the JSON contract every hook reads from, a minimal working example per event, and the traps that keep appearing in reviews.
+
+The events covered below — the ones that show up in almost every production setup:
+
+1. `SessionStart` — session bootstraps
+2. `PreToolUse` — model wants to call a tool
+3. `PostToolUse` — tool call has returned
+4. `PreCompact` — context compaction is about to run
+5. `Stop` — turn / assistant response ends
+6. `SessionEnd` — session is closing
+
+There are more events than this (`UserPromptSubmit`, `Notification`, `SubagentStop`, etc.) — worth knowing they exist, less commonly wired in early-stage setups.
+
+## The config schema
+
+All hooks live in `.claude/settings.json` under the top-level `hooks` key. The real schema is:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": ".claude/hooks/pre_bash.sh" }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          { "type": "command", "command": ".claude/hooks/post_edit.sh" }
+        ]
+      }
+    ],
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": ".claude/hooks/session_start.sh" } ] }
+    ]
+  }
+}
+```
+
+Three rules worth internalising:
+
+- The top-level `hooks` key holds an object, keyed by event name.
+- Each event holds an **array of groups**. Each group has an optional `matcher` (a string used to scope the group) and a `hooks` array of `{ type: "command", command: "..." }` entries.
+- `matcher` is supported on tool-call events (`PreToolUse`, `PostToolUse`) and on a handful of others (`SessionStart` matches on `source`, `SessionEnd` on `reason`, `PreCompact` on `trigger`, etc.). When in doubt, check the docs for the specific event before relying on it.
+
+## How a hook reads its input
+
+This is the part the docs bury and the part that catches every first-time hook author: **hook scripts receive a JSON object on stdin**, not via environment variables. Read it, parse it, do your work.
+
+A minimal harness every hook can start from:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+input=$(cat)                                          # the entire JSON object
+event=$(jq -r '.hook_event_name'      <<<"$input")    # e.g. "PreToolUse"
+session_id=$(jq -r '.session_id'      <<<"$input")
+cwd=$(jq -r '.cwd'                    <<<"$input")
+transcript=$(jq -r '.transcript_path' <<<"$input")    # path to the session transcript
+```
+
+Tool-call events (`PreToolUse`, `PostToolUse`) extend that payload with:
+
+```bash
+tool_name=$(jq -r '.tool_name'    <<<"$input")        # "Bash", "Edit", "Read", ...
+tool_input=$(jq -c '.tool_input'  <<<"$input")        # JSON of what the tool was called with
+tool_response=$(jq -c '.tool_response' <<<"$input")   # PostToolUse only — what came back
+```
+
+Other events expose event-specific keys (`PreCompact` carries a `trigger`; `SessionEnd` carries a `reason`; etc.). Check the JSON yourself with `jq '.'` if you're unsure — printing the full payload to a log file is the fastest way to learn what's available:
+
+```bash
+input=$(cat); echo "$input" | jq '.' >> /tmp/claude-hook.log
+```
+
+## `SessionStart` — the orientation hook
+
+Fires once per session, before the user's first message is processed.
+
+**When it's useful:** inject dynamic context that the model would otherwise have to ask for — current branch, open tickets, last deploy time, recent test status. Output to stdout becomes part of the initial context.
+
+**Minimal working example:**
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/session_start.sh
+set -euo pipefail
+
+input=$(cat)
+cwd=$(jq -r '.cwd' <<<"$input")
+cd "$cwd" 2>/dev/null || true
+
+echo "Branch: $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+echo "Last commit: $(git log -1 --format='%h %s' 2>/dev/null || echo none)"
+echo "Open PRs: $(gh pr list --author @me --json number -q 'length' 2>/dev/null || echo '?')"
+echo "Test status: $(cat .claude/last-test.txt 2>/dev/null || echo unknown)"
+```
+
+Keep it under 500ms. A slow `SessionStart` is the first impression every new session gets.
+
+**Gotcha:** stdout goes into context. stderr does not. If you want to log something without polluting the context window, write to a file or to stderr.
+
+## `PreToolUse` — the gatekeeper
+
+Fires before any tool call. The hook decides whether the call proceeds, either via exit code or via a structured JSON response on stdout.
+
+- Exit `0` and no JSON on stdout: proceed.
+- Exit non-zero: abort. Claude sees the block and adapts its plan.
+- Emit a structured JSON decision on stdout for richer control (allow / deny / ask) — see the docs for the response schema if you need that.
+
+**When it's useful:** block dangerous commands, validate inputs, audit sensitive operations.
+
+**Minimal working example — block commits with staged secrets:**
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/pre_tool_use.sh
+set -euo pipefail
+
+input=$(cat)
+tool_name=$(jq -r '.tool_name' <<<"$input")
+
+# Only intercept Bash
+if [[ "$tool_name" != "Bash" ]]; then
+  exit 0
+fi
+
+cmd=$(jq -r '.tool_input.command // empty' <<<"$input")
+if [[ "$cmd" =~ git[[:space:]]+commit ]]; then
+  if git diff --cached | grep -E '(sk-[a-zA-Z0-9]{32,}|ghp_[a-zA-Z0-9]{36}|-----BEGIN)' >/dev/null; then
+    echo "Refusing commit: secret-shaped string in staged diff." >&2
+    exit 1
+  fi
+fi
+```
+
+**Matcher field:** `PreToolUse` honors a `matcher` against the tool name. Use it to scope hooks — `"matcher": "Bash"` runs the hook only for Bash calls. Unmatched groups don't execute the script at all (it's correctness, not just overhead).
+
+**Gotchas:**
+- The happy-path exit must be fast. This hook runs on **every** matched tool call. A 50ms hook becomes a noticeable drag over a 50-call session.
+- Avoid network calls in `PreToolUse`. A slow lookup stalls the whole loop, and the hook can't distinguish a real block from a timeout. See [SEC-08](/fixes/sec-08-pre-tool-use-hook-makes-network-call) for the full anti-pattern.
+- Output to stdout is shown to the model. Use stderr for diagnostics you don't want re-fed into context.
+
+## `PostToolUse` — the reactor
+
+Fires after a tool call returns, with access to both the input and the output.
+
+**When it's useful:** format files after `Edit`/`Write`, append to an audit log, invalidate caches, notify CI.
+
+**Minimal working example — auto-format edited files:**
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/post_tool_use.sh
+set -euo pipefail
+
+input=$(cat)
+tool_name=$(jq -r '.tool_name' <<<"$input")
+
+if [[ "$tool_name" != "Edit" && "$tool_name" != "Write" ]]; then
+  exit 0
+fi
+
+# `file_path` is the conventional key Edit/Write use inside `tool_input`
+path=$(jq -r '.tool_input.file_path // empty' <<<"$input")
+[[ -z "$path" ]] && exit 0
+
+case "$path" in
+  *.ts|*.tsx|*.js|*.jsx) npx --yes prettier --write --log-level warn "$path" ;;
+  *.py)                  ruff format "$path" ;;
+  *.go)                  gofmt -w "$path" ;;
+  *.rs)                  rustfmt --edition 2021 "$path" ;;
+esac
+```
+
+**Matcher field:** same semantics as `PreToolUse`. Scope by tool name.
+
+**Gotchas:**
+- Non-zero exit is **non-blocking** at this point — the tool call already succeeded. The exit code is logged but doesn't rewind the operation.
+- Don't run long-lived processes. Formatters complete in <200ms; linters that run the whole repo don't belong here. See [HOK-02](/fixes/hok-02-hook-blocks-longer-than-5s-without-timeout) for the timeout discipline.
+- If two edits touch the same file in quick succession, your formatter may race. Use a lock file or accept occasional double-format. Discussed under [HOK-08](/fixes/hok-08-concurrent-hooks-race-on-the-same-file).
+
+## `Stop` — the turn-end hook
+
+Fires when the model finishes responding (either naturally or via interruption). Runs once per assistant turn.
+
+**When it's useful:** append to an audit log, ping a notification channel when a long-running task finishes, snapshot session state.
+
+**Minimal working example — audit log line per turn:**
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/stop.sh
+set -euo pipefail
+
+input=$(cat)
+session_id=$(jq -r '.session_id' <<<"$input")
+cwd=$(jq -r '.cwd' <<<"$input")
+
+mkdir -p "$cwd/.claude"
+jq -nc \
+  --arg session "$session_id" \
+  --arg ts "$(date -Iseconds)" \
+  --arg branch "$(cd "$cwd" && git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)" \
+  '{session: $session, ts: $ts, branch: $branch}' \
+  >> "$cwd/.claude/audit.jsonl"
+```
+
+**Gotchas:**
+- Don't block. The user is waiting for the turn to "feel done". Append-and-exit patterns beat synchronous network calls here.
+- Redirect errors to stderr or a log file. Any stdout gets captured into the session trace and risks being re-fed as context. See [HOK-06](/fixes/hok-06-hook-writes-errors-to-stdout-instead-of-stderr).
+
+## `PreCompact` — the memory snapshot hook
+
+Fires when Claude is about to compact the conversation — either automatically when context approaches the auto-compact threshold or on `/compact`. Runs **before** the summary is generated.
+
+**When it's useful:** snapshot state the summary might drop. Active TODO items, working goals, open files. Then reference the snapshot back in a later turn or in the next session.
+
+**Minimal working example:**
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/pre_compact.sh
+set -euo pipefail
+
+input=$(cat)
+session_id=$(jq -r '.session_id' <<<"$input")
+cwd=$(jq -r '.cwd' <<<"$input")
+trigger=$(jq -r '.trigger // "unknown"' <<<"$input")   # "auto" or "manual"
+
+dir="$cwd/.claude/snapshots"
+mkdir -p "$dir"
+
+cat > "$dir/${session_id}.yaml" <<EOF
+session: ${session_id}
+ts: $(date -Iseconds)
+trigger: ${trigger}
+branch: $(cd "$cwd" && git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
+EOF
+```
+
+**Gotchas:**
+- `PreCompact` fires on auto-compact, not just manual. If you only want snapshots on `/compact`, branch on the `trigger` field of the input JSON.
+- Don't write to the same file on every compact. Partition by session ID or timestamp — otherwise you'll find a 500KB snapshot file three weeks in.
+
+## `SessionEnd` — the cleanup hook
+
+Fires when a session closes — the user exits, the CLI terminates, or the session times out.
+
+**When it's useful:** persist state across sessions, roll up metrics, clean up temp files, update a "last-session" marker.
+
+**Minimal working example — persist session summary:**
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/session_end.sh
+set -euo pipefail
+
+input=$(cat)
+session_id=$(jq -r '.session_id' <<<"$input")
+cwd=$(jq -r '.cwd' <<<"$input")
+reason=$(jq -r '.reason // "unknown"' <<<"$input")
+
+dir="$cwd/.claude/sessions"
+mkdir -p "$dir"
+
+{
+  echo "# Session ${session_id}"
+  echo ""
+  echo "- ended: $(date -Iseconds)"
+  echo "- reason: ${reason}"
+  echo "- branch: $(cd "$cwd" && git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+  echo "- last commit: $(cd "$cwd" && git log -1 --format='%h %s' 2>/dev/null)"
+  echo "- changed files:"
+  cd "$cwd" && git diff --name-only "HEAD@{1}..HEAD" 2>/dev/null | sed 's/^/  - /' || true
+} > "$dir/${session_id}.md"
+```
+
+**Gotchas:**
+- Don't rely on `SessionEnd` for critical persistence — it may not fire if the CLI crashes. Anything truly load-bearing should be written incrementally by `Stop` or `PostToolUse` and reconciled on the next `SessionStart`.
+- Hard timeout: after a few seconds the CLI will stop waiting. Long cleanup belongs in a detached background process, not the hook itself.
+
+## The patterns worth stealing
+
+Across every review, five patterns show up that consistently pay their cost back:
+
+1. **`PreToolUse` secret-scan on `git commit`.** Zero false positives in practice, catches real leaks.
+2. **`PostToolUse` auto-format.** Removes "format fix" noise from every LLM-generated diff.
+3. **`SessionStart` context hydration.** Biggest impact on first-turn quality in any setup.
+4. **`Stop` JSONL audit log.** Cheapest observability you can bolt onto an agent.
+5. **`PreCompact` snapshot.** Saves the "wait, why did Claude forget we fixed that?" moments that happen mid-long-session.
+
+## The gotchas to internalise
+
+Most broken hook setups share a small handful of mistakes:
+
+- **No `set -euo pipefail`** → failures are silent until they aren't. See [SEC-01](/fixes/sec-01-shell-hook-is-missing-set-euo-pipefail).
+- **Reading inputs from env vars** → most common first-week mistake. The contract is JSON on stdin. Env vars are not populated with hook payload.
+- **Printing verbose diagnostics to stdout** → pollutes the context the model re-reads. Use stderr.
+- **Missing `chmod +x`** → hook exists, never runs. Flagged by [HOK-07](/fixes/hok-07-hook-script-is-not-executable).
+- **Recursive invocation** → a hook that calls `claude` again will infinite-loop fast.
+- **No timeout on external calls** → one slow `curl` and the agent feels unresponsive. Always wrap with `timeout 5 ...` or add `--max-time 5`.
+- **Wrong event chosen** → formatting in `PreToolUse` instead of `PostToolUse`, or snapshotting in `Stop` instead of `PreCompact`. See [HOK-05](/fixes/hok-05-wrong-hook-event-type-chosen).
+
+## Troubleshooting
+
+If a hook isn't firing:
+
+1. `chmod +x .claude/hooks/your_hook.sh`
+2. Check `.claude/settings.json` is valid JSON: `jq '.' .claude/settings.json`
+3. Verify the event name is spelled correctly — it's case-sensitive (`PreToolUse`, not `pretooluse`)
+4. Confirm the matcher is right — an over-narrow matcher silently skips calls. Note that matcher semantics can be literal or regex depending on the event and the characters you use; verify with the docs if you depend on regex behaviour.
+5. Tail a log from inside the hook to confirm invocation:
+   ```bash
+   echo "hook fired: $(date -Iseconds)" >> /tmp/hook.log
+   ```
+6. Print the input JSON to a log to confirm what's being passed:
+   ```bash
+   input=$(cat); echo "$input" | jq '.' >> /tmp/hook-input.log
+   # then `tee` it back into your downstream pipeline:
+   echo "$input" | rest-of-your-script
+   ```
+
+## Where to go next
+
+Hooks are one of three layers of guardrails: rules (markdown in `.claude/rules/`), hooks (scripts in `.claude/hooks/`), and review (external audit). Most setups over-invest in rules and under-invest in hooks — hooks are enforced, rules are suggested.
+
+If you want a targeted review of which hooks are pulling weight and which are decoration, [run a free Rulepack review](/review). The output includes a hook-by-hook grade and concrete fix scripts.

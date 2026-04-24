@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "github": {
+      "command": "/Users/bob/tools/mcp-github-server",
+      "args": ["--port", "8080"]
+    },
+    "knowledge-base": {
+      "type": "sse",
+      "url": "http://internal.example.com/mcp"
+    },
+    "remote-db": {
+      "type": "http",
+      "url": "${DATABASE_MCP_URL}/mcp"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "description": "MCP configuration issues: no timeout, hardcoded paths, missing auth, undefined env var.",
+  "expected_findings": [
+    { "check_id": "MCP-02", "severity": "medium", "must_appear": true, "evidence_file": ".claude/settings.json" },
+    { "check_id": "MCP-05", "severity": "medium", "must_appear": true, "evidence_file": ".claude/settings.json" },
+    { "check_id": "SEC-05", "severity": "high", "must_appear": true, "evidence_file": ".claude/settings.json" }
+  ],
+  "expected_score_range": [55, 85],
+  "min_findings_total": 2,
+  "max_findings_total": 7
+}

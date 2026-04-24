@@ -1,0 +1,8 @@
+{
+  "env": {
+    "MISSING_VAR": "${UNDEFINED_API_KEY}",
+  },
+  "hooks": {
+    "PreToolUse": [],
+  }
+}

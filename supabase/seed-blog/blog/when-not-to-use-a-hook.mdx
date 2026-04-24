@@ -1,0 +1,122 @@
+---
+title: "When not to use a hook"
+description: "Hooks are the flashiest feature in Claude Code, which is exactly why they are over-used. Five situations where a rule, a command, or nothing at all is the better answer."
+date: "2026-04-24"
+tags: ["hooks", "patterns", "claude-md"]
+category: patterns
+featured: false
+---
+
+Every Rulepack review we run turns up at least one hook that should not exist. Usually it is a `PostToolUse(Edit|Write)` that reminds the model to "keep the rules in mind" on every save, or a `SessionStart` that pastes in 800 tokens of project history the model will read and then quietly ignore.
+
+Hooks are the only Claude Code feature that executes deterministically — so when they are the right tool, nothing else comes close. But that same determinism is the reason the wrong hook is worse than no hook at all. A rule that the model ignores costs nothing. A hook that fires 400 times a session costs context, latency, and trust in every other hook you have wired up.
+
+This post is the inverse of our [hook patterns post](/blog/claude-code-hook-patterns) — five situations where the answer is "not a hook", plus a decision flow for picking the right layer.
+
+## Hook, rule, command, nothing?
+
+Before reaching for `.claude/hooks/`, walk this tree:
+
+```text
+Does the thing need to run deterministically, every time, without the model's cooperation?
+├── Yes → hook (keep reading to make sure it's the right event)
+└── No ↓
+
+Is it guidance the model should apply when relevant?
+├── Yes, project-wide → rule in .claude/rules/
+├── Yes, path-scoped  → rule with `paths:` frontmatter
+└── No ↓
+
+Is it a repeatable workflow you invoke explicitly?
+├── Yes → skill or slash command
+└── No ↓
+
+Does it need to live somewhere at all?
+└── No → don't write it
+```
+
+Most over-eager hooks fail at node one: the thing does not actually need to run every time, and the author wanted the feeling of enforcement without the cost.
+
+## 1. The "always remind me" hook
+
+The single most common anti-pattern. A `PostToolUse(Edit|Write)` hook that prints something like:
+
+```bash
+echo "Remember: tests go in tests/, not alongside source." >&2
+```
+
+This is a rule in hook clothing. The model does not need to be reminded 40 times per session — it needs the fact to be visible at the start of the session, in a location it already reads. Which means:
+
+- Stable project fact? Goes in `CLAUDE.md`.
+- Fact that only matters in certain paths? Goes in `.claude/rules/<topic>.md` with a `paths:` frontmatter field so it only activates when Claude touches matching files.
+
+The give-away: if the hook message is the same every time it fires, you wrote a rule and put it in the wrong file. Rules are expressive, cheap, and don't spam the tool-call trace. Reminder-hooks teach the model that hook output is background noise — which is a very expensive thing to teach it if you later write a hook that genuinely needs to be read.
+
+## 2. The duplicate-of-`/review` hook
+
+A `Stop` hook that runs `eslint --fix`, re-runs the tests, and posts a summary of what changed. You wrote a `/review` in a hook because it felt more automatic.
+
+The trade-off is worse than it looks. `Stop` hooks run on every turn, including ones where the model only answered a question. You are now re-running the test suite after the model explained what a function does. Your session gets slower, your audit log fills with irrelevant entries, and the model starts to see delays that look like flaky infrastructure.
+
+Built-in `/review` exists precisely for the post-hoc case. It runs when you ask for it, not on every turn. The hook-worthy version of this workflow is narrower: a `PostToolUse(Edit|Write)` that runs the formatter for the single file that was just changed, so the model sees the canonical version on its next read. That is a 50-millisecond operation on one file, not a 30-second test run on the whole repo.
+
+Rule of thumb: if your hook duplicates something you would run yourself after the session ends, it probably belongs at the end of the session — which is what `/review` is for.
+
+## 3. The wrong-event hook
+
+Claude Code has a long list of hook events — `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `PreCompact`, `PostCompact`, `SessionEnd`, and more. The closer you look, the more often a newly-written hook is on the wrong one.
+
+Three examples we see in reviews:
+
+- **"Context hydration" written as `UserPromptSubmit` instead of `SessionStart`.** The author wanted Claude to see the current branch and open findings. `UserPromptSubmit` fires on every prompt — so the context gets injected 30 times per session, polluting conversation, then surviving compaction as noise. `SessionStart` fires once and is the correct event.
+- **"Format on save" written as `Stop` instead of `PostToolUse(Edit|Write)`.** `Stop` fires when the assistant finishes its turn, often after ten edits. Running `prettier` on every file in the repo when the model has edited three of them is wasteful. `PostToolUse(Edit|Write)` gives you the file path the model just wrote, so you can format exactly one thing.
+- **"Block dangerous Bash" written as `PostToolUse` instead of `PreToolUse`.** `PostToolUse` fires after the tool runs. If you are trying to block `rm -rf /`, post-hoc is too late. `PreToolUse` with exit code 2 is the only event that actually blocks the call — exit code 1 is treated as non-blocking for historical reasons, which catches people off guard.
+
+When a hook is not giving you the effect you expected, the first question is not "is my script wrong" but "is this the right event". Most of the time it is not.
+
+## 4. The context-inflation hook
+
+The dangerous flavor of `SessionStart`. Someone writes a script that collects "useful context" and pipes it into the model — last ten commits, open PRs, failing tests, recent incidents, current sprint board. Token count of the hook output: 3,000. Token count of the project itself: small. The hook now consumes more context than the code.
+
+Two problems compound. First, the model starts every session with its context partially spent before a prompt arrives. Second, much of that context is ephemeral — last-commit log from Monday is stale by Wednesday — and the model has no way to know which parts are fresh. It treats the whole blob as equally authoritative, and over time you see it making decisions anchored in week-old incident data.
+
+The fix is rarely "a better hook". It is almost always "less hook". Print a line or two:
+
+```bash
+echo "Branch: $(git branch --show-current) | Last deploy: $(git log -1 --format=%ar origin/main)"
+```
+
+If the model needs the open-findings report, let it run `gh pr list` on demand. Hooks should hand the model the anchor, not the ship.
+
+## 5. The "could have been a git hook" hook
+
+A `PreToolUse(Bash)` that intercepts `git commit` and runs `pnpm lint`. This sometimes makes sense — but often it is a Claude Code hook that re-implements what `.husky/pre-commit` or `.git/hooks/pre-commit` would do for every human on the team, not just you in a Claude session.
+
+When the check is about the repo, not the agent, put it in the repo's git-hooks. Then your teammates get the same protection, CI enforces it, and your Claude Code hook collapses to a one-liner that trusts the existing infrastructure. Claude Code hooks are for things that only apply to Claude-originated actions — secret scanning of the staged diff before a commit Claude wrote, for example, where the human would have reviewed the diff before running `git commit` anyway.
+
+A quick sniff test: if a human running the same command should get the same check, it is a git hook. If only the agent should, it is a Claude Code hook.
+
+## Common shape: explanation, not enforcement
+
+Most bad hooks have the same underlying shape: the author wanted to **explain** something to the model and reached for the hook system because it was the most visible tool. Hooks are not an explanation channel. They **decide** (block / allow / mutate). Explanations go in `CLAUDE.md` or `.claude/rules/`.
+
+A quick self-check for any hook you are about to write:
+
+1. If it does nothing but print, it is probably a rule.
+2. If it fires more than three times per session, it had better be cheap.
+3. If the same text appears in every firing, it is definitely a rule.
+4. If the model could have caught the problem by reading a better rule file, write the rule file.
+5. If it runs a heavyweight command (`pytest`, `pnpm build`), make sure it is `PreToolUse` on a narrow matcher, not `Stop` on every turn.
+
+## The minimal hook set
+
+Most setups we review converge on roughly four hooks:
+
+- `PreToolUse(Bash)` — narrow safety block (rm -rf, secret-looking strings in `git commit`)
+- `PostToolUse(Edit|Write)` — format single-file on save
+- `SessionStart` — print a small orientation line (branch, last deploy)
+- `PreCompact` — snapshot session state to a file so it survives context loss
+
+Everything else has been a rule in disguise. When you catch yourself writing a fifth hook, walk the decision tree at the top of this post again. The answer is usually somewhere else in the tree.
+
+Guardrails work because each layer does what it is good at. Rules shape defaults. Hooks enforce the things that absolutely must happen. `/review` audits the output. The moment one layer starts doing another layer's job, the whole system gets noisier and less trusted. If you want a second pair of eyes on which of your hooks are pulling their weight, [run a free Rulepack review](/review) and we will flag the ones that should have been rules.

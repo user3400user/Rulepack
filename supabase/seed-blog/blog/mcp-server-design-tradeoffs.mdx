@@ -1,0 +1,321 @@
+---
+title: "MCP server design tradeoffs"
+description: "stdio vs SSE vs HTTP, auth patterns, timeout envelopes, tool-name collisions, and how to keep an MCP server from being the slowest thing in the agent loop."
+date: "2026-04-24"
+tags: ["mcp", "deep-dive", "infrastructure"]
+category: deep-dive
+featured: false
+---
+
+The Model Context Protocol is young, and the rough edges show up the moment a second MCP server joins the first. This walks through the decisions that matter — transport, auth, timeouts, naming, performance — opinionated on the defaults that work.
+
+## Transport: stdio, SSE, or HTTP
+
+Every MCP server speaks one of three transports. The choice drives deployment, auth, latency, and failure mode.
+
+### stdio
+
+The server is a local subprocess. Claude Code spawns it, reads stdout, writes stdin. JSON-RPC over line-delimited JSON.
+
+**When to use:** local-only tools (filesystem, git, local DB); zero network surface; lowest latency (~1-2ms per call vs ~50ms for a local HTTP hop); lifecycle tied to the session.
+
+**Config shape:**
+
+```json
+{
+  "mcpServers": {
+    "fs-tools": {
+      "command": "node",
+      "args": ["/workspace/my-app/mcp-servers/fs-tools/dist/server.js"],
+      "env": {
+        "ALLOWED_ROOT": "/workspace/my-app"
+      }
+    }
+  }
+}
+```
+
+**Tradeoffs:** one subprocess per session (costly if startup is expensive — ML models, cache warming); no cross-session sharing; deployment is "ship the binary to the user's machine". stdio is the correct default for most internal MCP servers.
+
+### SSE (Server-Sent Events)
+
+> **Deprecated for new servers.** Current Claude Code MCP docs flag SSE as deprecated in favour of streamable HTTP. Existing SSE servers still connect, but new builds should target HTTP unless you specifically need long-lived push that HTTP streaming can't model.
+
+The server runs as a long-running HTTP service. Claude Code opens an SSE stream and posts back via a separate HTTP endpoint.
+
+**When to use (legacy / niche):** existing SSE infrastructure; server-initiated push that genuinely needs the persistent connection model. For green-field servers, prefer HTTP.
+
+**Config shape:**
+
+```json
+{
+  "mcpServers": {
+    "search-backend": {
+      "url": "https://mcp.example.com/sse",
+      "headers": {
+        "Authorization": "Bearer ${MCP_SEARCH_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+**Tradeoffs:** long-lived connections get killed by load balancers with short idle timeouts (tune LB or accept reconnection churn); auth is your problem to wire; debugging is harder than stdio's "run with `--verbose`".
+
+### HTTP (streamable)
+
+The newest transport. Stateless-ish HTTP with streaming responses. Simpler than SSE if you already run HTTP services.
+
+**When to use:** standard HTTP operational patterns; no need for server push; simplest deployment (L7 load balancer, health checks, horizontal scaling).
+
+**Config shape:** same `url` + `headers` pattern as SSE — the transport is negotiated at connect time.
+
+**Tradeoffs:** no push semantics (fine for tool-call-only servers); each invocation is a fresh HTTP exchange — slightly more overhead, more resilient to intermediaries.
+
+### Decision heuristic
+
+| Scenario | Transport |
+|---|---|
+| Local file/git/db tools | stdio |
+| Shared backend with auth, <10 tools | HTTP |
+| Shared backend with push notifications | SSE |
+| Expensive-startup server, single-user | stdio with warmup |
+| Multi-tenant SaaS MCP | HTTP behind API gateway |
+
+When in doubt, start with stdio. Promoting to SSE or HTTP later is straightforward; the reverse is a rewrite.
+
+## Authentication
+
+Claude Code passes whatever headers you configure; the rest is the server's job. Four patterns show up in reviews.
+
+### Bearer token from env var
+
+The default for a reason. Read the token from an env var at MCP config time, validate on every request server-side.
+
+```json
+{
+  "mcpServers": {
+    "internal-api": {
+      "url": "https://mcp.internal.example.com/sse",
+      "headers": {
+        "Authorization": "Bearer ${INTERNAL_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Never hardcode the token in `settings.json` — the file commits to version control or ends up in screenshots. See [SEC-09](/fixes/sec-09-credentials-in-settings-json-env-block).
+
+### mTLS
+
+For high-security internal networks. The client presents a cert; the server validates against an internal CA. Overkill for most setups, correct for anything touching production data. Configure the cert path via env at server startup, not in `settings.json`.
+
+### OAuth 2.0 with device flow
+
+For consumer-ish MCP servers with user sign-in. Complex to build, smooth once built. Most internal teams don't need this.
+
+### No auth (loopback only)
+
+An MCP server bound to `127.0.0.1` with no auth is pragmatic for local dev tools. Anything beyond loopback needs at least a bearer token. See [SEC-05](/fixes/sec-05-mcp-server-config-lacks-authentication-or-uses-obvious-defaults) — one of the most frequent Critical findings in reviews.
+
+### What not to do
+
+- Commit `"Authorization": "Bearer YOUR_TOKEN"` as a placeholder — it gets copy-pasted into real config.
+- Rotate tokens by editing `settings.json`. Use env vars plus a secret manager.
+- Treat VPN topology as the whole auth story. Zero-trust is the direction of travel.
+
+## Timeouts
+
+MCP timeouts are the most common source of "the agent feels broken". The model waits, the tool hangs, the session stalls.
+
+### `MCP_TIMEOUT` — the env var that exists
+
+Claude Code reads one documented env var: `MCP_TIMEOUT`, which controls how long the CLI waits for an MCP server to start up and respond to the initial handshake. Default is short — a few seconds.
+
+```bash
+export MCP_TIMEOUT=30000  # 30 seconds, in milliseconds
+```
+
+Raise this when:
+- The server has a slow cold start (loading models, warming caches, booting a Docker container).
+- The first request requires an auth handshake that rounds-trips to a provider.
+
+Don't raise it to hide a startup bug. A server that takes 60 seconds to start is a server waiting to timeout in production.
+
+### What the config does *not* support
+
+There is no `"timeout"` field inside an individual MCP server entry in `settings.json` or `.mcp.json`. The config is declarative — command, args, env, url, headers — and the startup envelope lives in `MCP_TIMEOUT`. See [MCP-02](/fixes/mcp-02-mcp-server-config-has-no-timeout) for the full anti-pattern; the fix is always to set the env var, not to invent a JSON field.
+
+### Per-tool-call timeouts live in the server
+
+Claude Code does not expose a documented per-tool-call timeout knob today. If you need one, enforce it server-side: every tool handler should wrap its external work in its own timeout, return a structured timeout error to the client, and let Claude Code's retry / replanning loop handle the rest.
+
+```typescript
+// Inside an MCP server tool handler
+async function fetchData(params: FetchParams): Promise<ToolResult> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+
+  try {
+    const res = await fetch(params.url, {
+      signal: controller.signal,
+      headers: { "User-Agent": "mcp-fetch/1.0" },
+    });
+    return { content: [{ type: "text", text: await res.text() }] };
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "Upstream timeout after 10s" }],
+      };
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+```
+
+Returning an error result with `isError: true` lets the model adapt. Throwing an unhandled exception kills the tool-call slot and gives the model less to work with.
+
+## Tool-name collisions
+
+Claude Code routes tool calls by name. If two MCP servers both expose a tool called `search`, the one that wins depends on registration order — and that's a bug waiting to happen.
+
+### The naming discipline
+
+- Prefix every tool name with the server's domain: `db_search`, `fs_read`, `gh_create_issue`.
+- Keep prefixes short and obvious. Two to four characters is the sweet spot.
+- Never expose tools like `get`, `list`, `query` without a prefix. These collide in every multi-server setup.
+
+```typescript
+// server.ts — a well-named MCP server
+server.tool(
+  "db_search",
+  "Search customer records by name or email",
+  { query: z.string(), limit: z.number().optional() },
+  async ({ query, limit }) => { /* ... */ }
+);
+
+server.tool(
+  "db_record_fetch",
+  "Fetch a customer record by ID",
+  { id: z.string().uuid() },
+  async ({ id }) => { /* ... */ }
+);
+```
+
+### Why not a config-level tool-prefix field?
+
+Claude Code's MCP config does not support a top-level "prefix all tools" field. Every server owns its own tool names — it is the server author's responsibility to keep them unique. [MCP-04](/fixes/mcp-04-tool-name-collision-between-two-mcp-servers) calls this out as one of the top three review findings in multi-server setups.
+
+The right fix is in the server code. The tempting fix — inventing a new field in `settings.json` — is wishful thinking; Claude Code does not read it.
+
+### Collision triage
+
+If collisions exist and renaming breaks callers, the mitigation is to disable one server temporarily and rename its tools in a major version bump. Do not rely on load order — it is unstable across CLI versions.
+
+## Keeping an MCP server fast
+
+The model's loop spends most of its time waiting for tools. If your MCP server is slow, every task that touches it is slow. Five design habits.
+
+### 1. Keep tools narrow
+
+A single tool should do one thing well. `db_search` returns a list. `db_record_fetch` returns a record. `db_search_and_enrich_and_score` is three tools pretending to be one.
+
+Narrow tools let the model chain calls intentionally. Wide tools force the server to make assumptions, one of which will be wrong.
+
+### 2. Return small payloads
+
+Ship the minimum the model needs. A tool that returns 10 KB of JSON is fine; a tool that returns 500 KB is a context-window problem.
+
+```typescript
+// BAD — returns full raw records
+return { content: [{ type: "text", text: JSON.stringify(records) }] };
+
+// GOOD — returns a summary + pagination
+return {
+  content: [
+    {
+      type: "text",
+      text: JSON.stringify({
+        items: records.map(r => ({ id: r.id, name: r.name, updated_at: r.updated_at })),
+        next_cursor: records.length === limit ? records[records.length - 1].id : null,
+      }),
+    },
+  ],
+};
+```
+
+### 3. Warm caches on startup
+
+For stdio servers, pre-load whatever the first tool call needs. A 500ms startup that makes every call 10ms beats a 10ms startup that makes the first call 500ms — the model feels the second one much more.
+
+### 4. Parallelise inside a single tool
+
+If a tool aggregates data from multiple sources, fetch in parallel — `Promise.all` inside the handler saves a round-trip versus letting the model chain serial calls.
+
+### 5. Fail fast and specific
+
+A 500 with a stack trace tells the model nothing. A structured error with `isError: true` and a human-readable message lets it try the next thing.
+
+```typescript
+return {
+  isError: true,
+  content: [
+    { type: "text", text: "Record 7c8a-4d2f not found. Call db_search first to get a valid ID." },
+  ],
+};
+```
+
+## Observability
+
+Three signals worth emitting from day one: per-tool latency histogram, error rate by tool, call count per session (catches tools the model calls in a loop because it can't parse the output). Push to Prometheus, Datadog, or a local JSONL tail. The goal is knowing which tool to fix, not building a full APM.
+
+## A minimal well-designed MCP server
+
+Putting the pieces together:
+
+```typescript
+// server.ts
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+
+const server = new Server(
+  { name: "example-tools", version: "1.0.0" },
+  { capabilities: { tools: {} } }
+);
+
+server.tool(
+  "ex_search",
+  "Search the example index by query string.",
+  { query: z.string().min(1).max(500), limit: z.number().int().min(1).max(50).optional() },
+  async ({ query, limit = 10 }) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5_000);
+    try {
+      // ...real fetch here...
+      return { content: [{ type: "text", text: JSON.stringify({ query, limit, items: [] }) }] };
+    } catch (err) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: err instanceof Error ? err.message : "search failed" }],
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+);
+
+await server.connect(new StdioServerTransport());
+```
+
+Prefixed tool names, zod input validation, per-call timeouts, structured errors. A small server that won't bite.
+
+## Where this leaves us
+
+Picking stdio when HTTP was right, shipping unauth'd, ignoring `MCP_TIMEOUT`, or letting tool names collide — each one quietly costs agent quality until you can't tell whether the model is weak or the plumbing is.
+
+For an audit of an existing MCP setup — transport choice, auth posture, timeout hygiene, tool-name collisions — [run a free Rulepack review](/review). The report grades each MCP server against the same rubric referenced throughout this post.

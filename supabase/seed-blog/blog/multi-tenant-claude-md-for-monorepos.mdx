@@ -1,0 +1,232 @@
+---
+title: "Multi-tenant CLAUDE.md for monorepos"
+description: "Monorepos break the single-CLAUDE.md model. A layered structure — root plus per-package plus shared rules — keeps the model oriented without drifting or duplicating."
+date: "2026-04-24"
+tags: ["claude-md", "memory", "patterns", "monorepos"]
+category: patterns
+featured: false
+---
+
+A single `CLAUDE.md` at the repo root is easy to reason about. It gets loaded at session start, it orients the model, and everyone on the team edits the same file. That model breaks the moment your repo contains a Next.js app, a FastAPI service, and three shared libraries — each with different languages, different test runners, and different unspoken conventions.
+
+Most of the monorepos we see in Rulepack reviews have one of two failure shapes:
+
+1. **A single bloated root `CLAUDE.md`** trying to describe every sub-project. It runs 2,000 lines, contradicts itself, and mentions tooling that was removed in three of the packages a year ago.
+2. **Per-package `CLAUDE.md` files that were copy-pasted from an early version of one of them.** Each one is 80% identical to the others, and each has drifted in a slightly different direction. The model ends up following whichever one happens to be loaded first.
+
+Both failures point to the same missing piece: a clear division between what belongs at the root, what belongs in each package, and what belongs in shared rules that every package references rather than copies.
+
+## How Claude Code loads CLAUDE.md in a monorepo
+
+Before talking about how to structure things, it helps to be precise about the load order. The official memory docs spell it out; here is the short version for monorepo context:
+
+- Claude Code walks up the directory tree from your current working directory. Every `CLAUDE.md` it finds along the way gets concatenated into context at session start. `CLAUDE.local.md` is appended after `CLAUDE.md` in each directory.
+- `CLAUDE.md` files in subdirectories **below** your cwd do not load at launch. They load on demand when Claude reads files in those subdirectories. This is the useful part for monorepos.
+- Both root and project locations are valid: `./CLAUDE.md` and `./.claude/CLAUDE.md` are equivalent. Pick one per directory and stick with it.
+- When instructions conflict, the model may pick one arbitrarily — so avoiding conflict is the real design problem, not "what loads when".
+
+The nearest-match-on-demand behavior for subdirectory `CLAUDE.md` files is the lever the whole layered structure rests on. You can put apply-to-everything rules at the root, and apply-only-when-working-in-this-package rules in the package folder, and Claude pulls them in only when it opens a file in that package.
+
+## The three-layer structure
+
+A layout that holds up across languages and over time:
+
+```text
+repo/
+├── CLAUDE.md                          # Orientation + index
+├── .claude/
+│   ├── CLAUDE.md                      # Alternative root location
+│   └── rules/
+│       ├── cross-cutting.md           # Shared, applies everywhere
+│       ├── frontend.md                # paths: apps/web/**
+│       ├── backend.md                 # paths: apps/api/**
+│       ├── shared.md                  # paths: packages/**
+│       └── testing.md                 # paths: **/*.test.*
+├── apps/
+│   ├── web/
+│   │   ├── CLAUDE.md                  # Next.js specifics
+│   │   └── src/
+│   └── api/
+│       ├── CLAUDE.md                  # FastAPI specifics
+│       └── app/
+└── packages/
+    └── shared-types/
+        ├── CLAUDE.md                  # Thin; mostly pointers
+        └── src/
+```
+
+Three layers, each with a different job:
+
+- **Root `CLAUDE.md`** — map of the repo, where things live, what language each package speaks, one-line pointers to each sub-area. Loads on every session. Stays small.
+- **Per-package `CLAUDE.md`** — the five or ten things that are true about that package and not the others. Loads only when Claude opens a file in that package.
+- **Shared rules in `.claude/rules/`** — cross-cutting conventions written once, applied either globally or via `paths:` frontmatter so they activate automatically for matching files.
+
+The rule-of-thumb for splitting: a fact belongs in the root if it is useful for getting the model oriented at session start. It belongs in a package `CLAUDE.md` if it is the specific instruction that prevents a wrong choice in that package. It belongs in a shared rule if it is written once and referenced from multiple places.
+
+## What goes in the root
+
+The root `CLAUDE.md` for a monorepo is strictly orientation — not documentation. It answers the model's implicit first question: "where am I, and where is the thing I need to touch?"
+
+```markdown
+## What this is
+A developer-tooling monorepo. Three first-party apps (web, api, cli)
+plus shared packages under packages/.
+
+## Layout
+apps/web/           Next.js 15 + TypeScript — marketing + docs site
+apps/api/           FastAPI + Python 3.12 — public JSON API
+apps/cli/           Go 1.23 — single-binary CLI client
+packages/sdk-ts/    TypeScript client, published to npm
+packages/sdk-py/    Python client, published to pypi
+packages/proto/     Protobuf schemas; regenerated into each sdk/
+infra/              Terraform + GitHub Actions
+
+## Per-area context
+Each app under apps/ has its own CLAUDE.md with stack-specific rules.
+Shared cross-cutting conventions live in .claude/rules/.
+
+## Tooling
+- Yarn + Turborepo at the root (yarn dev / yarn build)
+- Each app's README has language-specific commands
+- pre-commit runs formatters repo-wide
+```
+
+Three hundred words, no conventions, no code samples. The model learns the map, and then discovers the rest as it opens files.
+
+## What goes in each package
+
+Package-level `CLAUDE.md` files are the counterpoint to the root's generality. They describe the specific conventions of one package — the things that would be wrong in any other package.
+
+A Next.js frontend under `apps/web/`:
+
+```markdown
+## apps/web — Next.js 15 + TypeScript
+
+## Conventions
+- App Router only. No pages/ directory.
+- Server components by default. "use client" only when you need state.
+- Fetching: use the typed @acme/sdk-ts client, never raw fetch to our API.
+- Styling: Tailwind + shadcn/ui. No CSS modules, no inline styles.
+- Forms: react-hook-form + zod resolver (we never hand-wire useState).
+
+## Commands (from this directory)
+yarn dev          # start on :3000
+yarn test         # vitest
+yarn typecheck    # tsc --noEmit
+
+## Gotchas
+- Next.js caches route handlers aggressively — add `export const dynamic = "force-dynamic"` on any handler that reads from the DB.
+- Our Tailwind config lives in tooling/tailwind/preset.ts, not in the app root.
+```
+
+A FastAPI backend under `apps/api/`:
+
+```markdown
+## apps/api — FastAPI + Python 3.12
+
+## Conventions
+- Type hints on every function and variable. No implicit Any.
+- Async everywhere. No blocking I/O in request handlers.
+- SQLAlchemy 2.0 async; never the legacy 1.x query style.
+- Pydantic v2 for all request/response schemas.
+- Errors through our shared AppError, not raw HTTPException.
+
+## Commands (from this directory)
+poetry run uvicorn app.main:app --reload --port 8000
+poetry run pytest -v
+poetry run alembic upgrade head
+
+## Gotchas
+- Our ORM models use `uuid.uuid4` as a Python-side default, not the SQL server default — SQLite test compat depends on it.
+- Every table has a tenant_id column and every query must filter by it.
+```
+
+These files are short on purpose. Thirty to fifty lines is enough. If a package-level file starts drifting over 100 lines, it is usually time to move the longer sections into `.claude/rules/` and leave the package file as a short "here are the things specific to this package" note.
+
+## When to use `@import` rather than copy
+
+Claude Code supports `@path/to/file.md` imports in `CLAUDE.md`. Imports expand inline at session start, up to five hops deep, and both relative and absolute paths work — relative paths are resolved from the file containing the import, not from the working directory.
+
+Imports are worth their context cost when:
+
+- **The same content should appear in multiple files verbatim.** One team's `apps/web/CLAUDE.md` and `apps/docs/CLAUDE.md` both wanted the same Tailwind conventions. Rather than copy, both files `@import ../../.claude/rules/tailwind.md`. One source of truth, no drift.
+- **A `README.md` already says exactly what you would have written.** `@README.md` in the root `CLAUDE.md` pulls the project overview in without restating it. Subsequent edits to the README are picked up automatically.
+- **The parent context lives outside the repo.** A `CLAUDE.md` can `@~/.claude/my-global-conventions.md` to pull in personal preferences that follow you across projects and worktrees.
+
+Imports are **not** worth it when:
+
+- They duplicate context the package-level `CLAUDE.md` already carries. Importing the root `CLAUDE.md` from every package file adds tokens and contradiction with no upside — the root file is already loaded on session start anyway.
+- The content is path-scoped. A rule that only applies to `apps/api/` should not be imported into every package's `CLAUDE.md`. Put it in `.claude/rules/backend.md` with a `paths:` frontmatter field and Claude will load it only when reading files under `apps/api/`.
+
+Imports load at launch alongside the `CLAUDE.md` that references them. They do not reduce context cost — they deduplicate source code. Use them to prevent drift, not to shrink token counts.
+
+## The shared-rules lever
+
+Path-scoped rules in `.claude/rules/` are the quiet workhorse of a monorepo setup. Each rule is a markdown file with a `paths:` field in the frontmatter:
+
+```markdown
+---
+paths:
+  - "apps/api/**/*.py"
+  - "packages/sdk-py/**/*.py"
+---
+
+# Python conventions (monorepo-wide)
+
+- Type hints on every function and variable.
+- Ruff with our shared config; no per-project overrides.
+- No `print()` in committed code — use the repo's logger utility.
+- Async everywhere; never mix threading into async handlers.
+```
+
+The model loads this rule when it opens a matching file, and ignores it otherwise. You write the rule once, you get it for free across every Python package.
+
+Three uses that earn their keep in every monorepo review we do:
+
+- **Language conventions** — one rule per language, activated by extension.
+- **Test conventions** — `paths: ["**/*.test.*", "**/tests/**"]`, a short block on naming, mocking, and what to never do.
+- **Deployment / infra** — `paths: ["infra/**", ".github/workflows/**"]`, so the model only sees infra-specific rules when it is actually touching infra files.
+
+Symlinks work here too. If you maintain a `shared-rules/` directory outside any one repo, you can symlink individual rule files into each repo's `.claude/rules/` and get the same rule everywhere without copy-paste.
+
+## The copy-paste-and-drift trap
+
+The most common monorepo anti-pattern: package-level `CLAUDE.md` files that were copy-pasted from one of the early packages and then slowly drifted. The symptom is easy to spot — run a diff between any two `apps/*/CLAUDE.md` files and you get a sea of near-identical lines with three genuine differences buried in it.
+
+The tell-tale signs:
+
+- Several packages claim different test runners for the same language.
+- "Commands" sections mention scripts that no longer exist in two of the packages.
+- The "Stack" section of one `CLAUDE.md` lists a library that was replaced two quarters ago.
+
+The fix is always the same shape: identify what is genuinely shared, lift it into `.claude/rules/`, and shrink each package `CLAUDE.md` down to the residue that is actually specific to that package. A 200-line `apps/web/CLAUDE.md` usually has 30 lines of genuine Next.js-specific context and 170 lines that belonged in shared rules the whole time.
+
+A simple recurring ritual: once a quarter, run a diff across every package-level `CLAUDE.md`. Any line that appears in two or more of them is a candidate for `.claude/rules/`. Any line that hasn't been touched in 12 months is a candidate for deletion.
+
+## Excluding noise from other teams' CLAUDE.md
+
+If you work in a big monorepo where other teams have their own CLAUDE.md files, Claude will dutifully load all of them when it walks up the tree. That is rarely what you want — another team's conventions at best add noise, at worst contradict yours.
+
+The `claudeMdExcludes` setting in `.claude/settings.local.json` skips files by path or glob:
+
+```json
+{
+  "claudeMdExcludes": [
+    "**/monorepo/other-team/CLAUDE.md",
+    "/home/user/monorepo/legacy/.claude/rules/**"
+  ]
+}
+```
+
+Keep this in `settings.local.json` so it stays machine-local and does not fight with teammates who want the included version. Enterprise-managed `CLAUDE.md` files cannot be excluded this way — and should not need to be.
+
+## A short checklist
+
+- [ ] Root `CLAUDE.md` is under 250 lines and is pure orientation.
+- [ ] Each package has its own `CLAUDE.md` that is specific to that package.
+- [ ] Anything shared across packages lives in `.claude/rules/`, scoped with `paths:`.
+- [ ] No package-level `CLAUDE.md` is more than 60% overlapping with another.
+- [ ] `@import` is used for genuine reuse, not for inflating context.
+- [ ] `claudeMdExcludes` is set if other teams' files are in the tree.
+
+Setups that follow this layout report the same qualitative change: the model stops asking "which test runner do we use again?" and starts behaving as if it had read the relevant README. For a detailed audit of whether your monorepo's `CLAUDE.md` layout is helping or hurting, [run a free Rulepack review](/review) — we flag the sections drifting between packages and the rules that would be cleaner under `paths:` scoping.

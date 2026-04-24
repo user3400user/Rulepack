@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings",
+  "permissions": {
+    "allow": [
+      "Bash(pnpm:*)",
+      "Bash(npx:*)",
+      "Bash(node:*)",
+      "Bash(git status)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git branch)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(ls:*)",
+      "Bash(mkdir:*)",
+      "Bash(cat:*)",
+      "Bash(grep:*)",
+      "Bash(find:*)",
+      "Bash(rg:*)",
+      "Bash(tsc:*)",
+      "Bash(supabase:*)",
+      "Bash(inngest-cli:*)"
+    ],
+    "deny": [
+      "Bash(rm -rf /:*)",
+      "Bash(sudo:*)",
+      "Bash(curl:* | bash)",
+      "Bash(curl:* | sh)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/post_tool_use_edit.sh"
+          }
+        ]
+      }
+    ],
+    "Stop": [],
+    "SessionStart": [],
+    "PreCompact": [],
+    "Notification": []
+  },
+  "env": {
+    "NODE_ENV": "development",
+    "CLAUDE_PROJECT_DIR": "/home/el-p/projects/rulepack"
+  }
+}

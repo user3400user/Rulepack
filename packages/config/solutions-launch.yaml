@@ -1,0 +1,158 @@
+# Launch Solutions Catalog (target: 15 at W12 launch, growing to 40 by Month 3)
+# Populated into Supabase `solutions` table by the seed script. Each entry here is
+# a design-spec, not the actual code — code lives in
+# `packages/kits/*/` or in a future `packages/solutions/` tree.
+
+version: "0.1.0"
+target_launch_count: 15
+target_month_3_count: 40
+target_month_6_count: 80
+
+solutions:
+  # --- SECURITY (5) ---
+  - id: sec-sandbox-hook
+    title: "PreToolUse bash guardrail"
+    category: security
+    stack_tags: [agnostic]
+    skill_level: intermediate
+    addresses_checks: [SEC-01, SEC-02, HOK-02]
+    pro_only: true
+    ships_in: security-baseline-kit
+    status: authored
+
+  - id: sec-secret-scanner
+    title: "Pre-commit secret scan"
+    category: security
+    stack_tags: [agnostic]
+    skill_level: intermediate
+    addresses_checks: [SEC-04]
+    pro_only: true
+    ships_in: security-baseline-kit
+    status: authored
+
+  - id: sec-sandbox-disabled-alert
+    title: "Fail fast when dangerouslyDisableSandbox is true"
+    category: security
+    stack_tags: [agnostic]
+    skill_level: beginner
+    addresses_checks: [SEC-06]
+    pro_only: true
+    ships_in: security-baseline-kit
+    status: authored
+
+  - id: sec-env-var-audit
+    title: "Audit settings.env against .env.example"
+    category: security
+    stack_tags: [agnostic]
+    skill_level: intermediate
+    addresses_checks: [SEC-09, SET-03]
+    pro_only: true
+    status: planned-w6
+
+  - id: sec-mcp-auth-enforcer
+    title: "MCP server config auth + timeout enforcement"
+    category: security
+    stack_tags: [agnostic]
+    skill_level: advanced
+    addresses_checks: [SEC-05, MCP-02]
+    pro_only: true
+    status: planned-w7
+
+  # --- MEMORY (2) ---
+  - id: mem-session-archiver
+    title: "Auto-archive CLAUDE.md learnings past threshold"
+    category: memory
+    stack_tags: [agnostic]
+    skill_level: intermediate
+    addresses_checks: [MEM-01, MEM-02]
+    pro_only: true
+    status: planned-w6
+
+  - id: mem-frontmatter-validator
+    title: "Ensure memory files have required frontmatter"
+    category: memory
+    stack_tags: [agnostic]
+    skill_level: beginner
+    addresses_checks: [MEM-06]
+    pro_only: true
+    status: planned-w6
+
+  # --- RULES (2) ---
+  - id: rul-anti-vibe-coding
+    title: "Anti-vibe-coding rule set"
+    category: rules
+    stack_tags: [agnostic]
+    skill_level: beginner
+    addresses_checks: [AP-01, RUL-05]
+    pro_only: true
+    ships_in: founders-os-kit
+    status: authored
+
+  - id: rul-error-handling-guard
+    title: "Rule against overly-defensive error handling"
+    category: rules
+    stack_tags: [typescript, python]
+    skill_level: intermediate
+    addresses_checks: [RUL-05]
+    pro_only: true
+    status: planned-w8
+
+  # --- COMMANDS (3) ---
+  - id: cmd-journal
+    title: "Founder daily journal command"
+    category: commands
+    stack_tags: [agnostic]
+    skill_level: beginner
+    addresses_checks: [CMD-01, CMD-02]
+    pro_only: true
+    ships_in: founders-os-kit
+    status: authored
+
+  - id: cmd-code-review
+    title: "Structured /review command with output contract"
+    category: commands
+    stack_tags: [agnostic]
+    skill_level: intermediate
+    addresses_checks: [CMD-03, CMD-04]
+    pro_only: true
+    status: planned-w7
+
+  - id: cmd-security-audit
+    title: "/security-audit across the repo"
+    category: commands
+    stack_tags: [agnostic]
+    skill_level: intermediate
+    addresses_checks: []
+    pro_only: true
+    ships_in: security-baseline-kit
+    status: authored
+
+  # --- HOOKS (2) ---
+  - id: hok-pre-compact-snapshot
+    title: "Snapshot session state before context-compact"
+    category: hooks
+    stack_tags: [agnostic]
+    skill_level: intermediate
+    addresses_checks: [MEM-05]
+    pro_only: true
+    status: planned-w6
+
+  - id: hok-session-lifecycle
+    title: "session_start + session_end hook pair"
+    category: hooks
+    stack_tags: [agnostic]
+    skill_level: beginner
+    addresses_checks: []
+    pro_only: true
+    ships_in: founders-os-kit
+    status: authored
+
+  # --- MCP (1) ---
+  - id: mcp-search-fallback
+    title: "MCP server with graceful-fallback logic"
+    category: mcp
+    stack_tags: [agnostic]
+    skill_level: advanced
+    addresses_checks: [MCP-03]
+    pro_only: true
+    status: planned-w9

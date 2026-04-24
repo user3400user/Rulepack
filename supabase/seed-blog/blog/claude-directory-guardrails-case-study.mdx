@@ -1,0 +1,128 @@
+---
+title: "The .claude/ directory that taught us about guardrails"
+description: "An anonymized review of a 40-rule .claude/ setup. Three rules were load-bearing. Most of the rest were silently slowing the team down."
+date: 2026-04-15
+tags: [case-study, rules, guardrails, architecture]
+category: case-study
+---
+
+Every Rulepack review surfaces a version of the same story: teams add rules to Claude Code faster than they delete them. Six months in, the `.claude/rules/` directory has grown into a 40-file thicket. New developers skim it and ignore most of it. The model reads it, respects about half, and contradicts itself on the other half.
+
+This is a real (anonymized) case study from a late-stage review. Company size, stack, and scale are disguised. Patterns and numbers are preserved.
+
+## The setup we reviewed
+
+A backend team of six engineers, Python + FastAPI + Postgres, running Claude Code for roughly nine months. Their `.claude/` directory at review time:
+
+| File | Lines | Last modified |
+| --- | --- | --- |
+| `CLAUDE.md` | 412 | 4 days ago |
+| `rules/backend.md` | 238 | 6 weeks ago |
+| `rules/testing.md` | 197 | 3 months ago |
+| `rules/security.md` | 156 | 5 months ago |
+| `rules/migrations.md` | 140 | 8 months ago |
+| ...35 more files | ~2,800 | varies |
+
+Total: **~3,900 lines** of rules. That's longer than `War and Peace`'s first chapter.
+
+The team's stated problem: "Claude keeps making the same mistakes we documented six months ago."
+
+## What we found
+
+We graded the rules by three criteria:
+
+1. **Load-bearing** — removing the rule visibly degrades output. Tested by feeding Claude 20 prompts with and without the rule loaded.
+2. **Stale** — references framework versions, file paths, or decisions that no longer hold.
+3. **Redundant** — repeats something already in `CLAUDE.md` or another rule file.
+
+Results:
+
+- Load-bearing: **3 rules** (7%)
+- Stale: **12 rules** (30%)
+- Redundant: **18 rules** (45%)
+- Aspirational / never enforced: **7 rules** (18%)
+
+Only 3 of 40 rules were actually changing the model's output in testable ways. The rest were either ignored, overridden by later rules, or contradicted by recent code.
+
+## The three rules that mattered
+
+The load-bearing three, by role:
+
+### 1. Tenant-scoping reminder
+
+```markdown
+# rules/tenant-isolation.md
+## EVERY query touching `customers`, `invoices`, `documents` tables MUST
+## include `tenant_id` in the WHERE clause. No exceptions. RLS is a backup,
+## not the primary defence.
+```
+
+Without this rule, Claude wrote tenant-leaking queries in 40% of relevant prompts. With it, zero.
+
+### 2. Async patterns
+
+```markdown
+# rules/async-patterns.md
+## Every external call needs a timeout. No bare `await external_api.call()`.
+```
+
+Without this rule, Claude shipped bare `await` calls in ~25% of relevant prompts. With it, ~4%.
+
+### 3. Test ritual
+
+```markdown
+# rules/testing-ritual.md
+## NEVER delete a failing test to make it pass. Find the actual bug.
+```
+
+Without this rule, Claude deleted tests in 3 of 20 test-failure prompts. With it, zero.
+
+> Three rules moved the model's behavior. The other 37 were either decoration or noise.
+
+## Why the rest didn't work
+
+We tested each of the other 37 rules in isolation. Patterns we saw:
+
+- **Rules about naming conventions**: the model already follows the conventions it infers from neighbouring code. Explicit rules don't add signal.
+- **Rules about file layout**: ditto. If `apps/api/app/routers/customers.py` exists, Claude creates `invoices.py` beside it. You don't need a rule for that.
+- **Rules that duplicate type signatures**: Pydantic v2, type hints, and SQLAlchemy async are all self-enforcing. Restating them as rules is noise.
+- **Aspirational rules** ("always write the happy path first"): these read like a style guide for humans. The model treats them as weak signals at best.
+
+## The delete list
+
+We recommended deleting or consolidating 32 of 40 rules. The team pushed back on 4 ("we just wrote that one"). After a two-week soak period, they agreed to delete 28.
+
+New `.claude/rules/` structure:
+
+```
+.claude/rules/
+├── tenant-isolation.md      (5 lines, load-bearing)
+├── async-patterns.md        (12 lines, load-bearing)
+├── testing-ritual.md        (8 lines, load-bearing)
+├── api-design.md            (consolidated: 180 → 45 lines)
+├── database-patterns.md     (consolidated: 140 → 60 lines)
+└── security.md              (consolidated: 156 → 80 lines)
+```
+
+Six files. 210 lines. Down from 40 files and ~3,900 lines.
+
+## The measurable outcome
+
+Six weeks after the cleanup:
+
+- Agent output _improved_ on the rule-consolidated tasks (fewer contradictions in the context window)
+- Token usage per prompt dropped ~40% (rules were eating context)
+- New-hire onboarding time fell from "a week to read through `.claude/`" to "afternoon"
+
+And the team stopped adding rules impulsively. The cleanup created a norm: a rule only lands if someone can show it changed a testable output.
+
+## What to steal
+
+You probably don't need to run this exact audit yourself. But here's the shape of the rule set that survives:
+
+- **Three or four load-bearing rules** that define behaviour the model wouldn't infer otherwise (tenant isolation, async discipline, test hygiene)
+- **One style guide** that consolidates formatting and naming, not split across files
+- **One architecture doc** (`CLAUDE.md`) that defines the project's intent — what, why, where
+- **Zero aspirational rules** — if you can't test whether the model is following it, it's decoration
+
+If you want a review of which of your rules are actually load-bearing, [start a free Rulepack review](https://rulepack.io). The report includes a rule-by-rule grading identical to the one in this post.

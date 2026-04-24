@@ -1,0 +1,238 @@
+# Rulepack Content Templates · 2026-04-25
+# Template ensemble per format. Randomized selection per content seed to avoid bot-detection patterns.
+
+version: "0.1.0"
+
+# ------------------------------------------------------------------
+# Video Short Templates (45-60s, Remotion-rendered)
+# ------------------------------------------------------------------
+video_short:
+  defaults:
+    duration_seconds: 55
+    resolution: "1080x1920"
+    fps: 30
+    max_script_chars: 900      # ~60s at ~150 wpm
+
+  hook_patterns:
+    - id: problem_statement
+      name: "Problem-First Hook"
+      template: |
+        [HOOK 3-5s] "Your Claude setup has a {{severity}} {{category}} issue you don't know about."
+        [PROBLEM 15-20s] Show the actual finding from this review. File path, line number, what's wrong.
+        [SOLUTION 15-20s] The fix, in code-diff form. Before → After.
+        [CTA 5s] "Scan yours free at rulepack.io"
+      best_for: ["security", "hooks"]
+
+    - id: score_shock
+      name: "Score-Reveal Hook"
+      template: |
+        [HOOK 3-5s] Fast score-counter animation: 0 → {{score}}/100. Red flash on reveal if <60.
+        [PROBLEM 15-20s] "Here's why." Top 2 findings with evidence.
+        [SOLUTION 15-20s] Quick-fix demonstration.
+        [CTA 5s] "Find yours at rulepack.io"
+      best_for: ["summary", "all"]
+
+    - id: before_after
+      name: "Before/After Reveal"
+      template: |
+        [HOOK 3-5s] Split-screen: "Before" code block on left. "After" on right hidden.
+        [PROBLEM 15-20s] Reveal why the before is broken. Animate the failure.
+        [SOLUTION 15-20s] Slide in the After. Highlight the diff.
+        [CTA 5s] "Auto-fix via rulepack.io"
+      best_for: ["rules", "commands"]
+
+    - id: wait_for_it
+      name: "Curiosity Loop"
+      template: |
+        [HOOK 3-5s] "I've seen 100 Claude Code setups. This one has a {{severity}} issue in {{file}}."
+        [PROBLEM 20s] Scroll through the file slowly. Highlight the problem at the last second.
+        [SOLUTION 15s] Fix it on screen with typed-out code.
+        [CTA 5s] "Scan yours at rulepack.io"
+      best_for: ["memory", "settings"]
+
+  cta_variants:
+    - "Scan your Claude setup free at rulepack.io"
+    - "Find your score at rulepack.io"
+    - "Run the free review: rulepack.io"
+    - "What's your Claude Code score? rulepack.io"
+
+# ------------------------------------------------------------------
+# OG Card Templates (Satori-rendered)
+# ------------------------------------------------------------------
+og_card:
+  sizes:
+    social: "1200x630"
+    story: "1080x1920"
+
+  layouts:
+    - id: score_hero
+      name: "Score-First Card"
+      components:
+        - element: brand_logo
+          position: "top-left"
+        - element: score_number
+          size: "huge"
+          color: "{{score_color}}"
+        - element: score_label
+          text: "Claude Setup Score"
+        - element: finding_teaser
+          text: "{{top_finding_title}}"
+        - element: cta_footer
+          text: "rulepack.io · Run your own"
+
+    - id: finding_focus
+      name: "Finding-First Card"
+      components:
+        - element: brand_logo
+          position: "top-left"
+        - element: severity_badge
+          text: "{{severity}}"
+          color: "{{severity_color}}"
+        - element: finding_title
+          text: "{{finding_title}}"
+        - element: code_snippet_preview
+          text: "{{truncated_snippet}}"
+        - element: cta_footer
+          text: "rulepack.io · Fix it free"
+
+# ------------------------------------------------------------------
+# X/Twitter Thread Templates
+# ------------------------------------------------------------------
+twitter_thread:
+  defaults:
+    tweets_min: 5
+    tweets_max: 8
+    chars_per_tweet_max: 270   # leave room for line breaks
+    include_share_card_in_first: true
+
+  patterns:
+    - id: findings_breakdown
+      name: "Finding-by-Finding Thread"
+      structure:
+        - role: hook
+          template: "Just analyzed a Claude Code setup. Score: {{score}}/100. Here are {{count}} issues most devs miss."
+        - role: top_finding_1
+          template: "1/ {{severity_emoji}} {{title}}\n\nFile: {{file_path}}:{{line}}\n{{quick_fix_summary}}"
+        - role: top_finding_2
+          template: "2/ {{severity_emoji}} {{title}}\n\n{{evidence_quote}}\n{{fix_summary}}"
+        - role: top_finding_3
+          template: "3/ {{severity_emoji}} {{title}}\n\n{{why_this_matters}}"
+        - role: pattern_insight
+          template: "{{insight_derived_from_findings}}"
+        - role: cta
+          template: "Run your setup through the free review at rulepack.io — takes 30 seconds."
+
+    - id: pattern_first
+      name: "Pattern-First Thread"
+      structure:
+        - role: hook
+          template: "🚨 Most Claude Code setups are missing ONE thing: {{missing_pattern}}\n\nHere's why this costs you daily."
+        - role: explain_pattern
+          template: "The pattern: {{pattern_description}}"
+        - role: example_good
+          template: "What good looks like:\n\n```\n{{good_example}}\n```"
+        - role: example_bad
+          template: "What we saw:\n\n```\n{{bad_example}}\n```"
+        - role: impact
+          template: "{{impact_statement}}"
+        - role: cta
+          template: "Scan your setup at rulepack.io — find yours in 30 seconds."
+
+# ------------------------------------------------------------------
+# LinkedIn Post Templates
+# ------------------------------------------------------------------
+linkedin_post:
+  defaults:
+    word_count_min: 300
+    word_count_max: 900
+    hashtag_count_max: 3       # LinkedIn penalizes hashtag-spam
+    first_line_hook_max_chars: 120
+
+  patterns:
+    - id: case_study
+      name: "Anonymous Case-Study"
+      structure:
+        - section: hook
+          template: "We ran an automated review on an anonymized Claude Code setup. Score: {{score}}/100. Here's what we found."
+        - section: context
+          template: "The team uses Claude Code for {{inferred_use_case}}. Standard TypeScript stack. Nothing out of the ordinary — which is the point."
+        - section: findings
+          template: "Three findings stood out:\n\n1. {{finding_1}}\n2. {{finding_2}}\n3. {{finding_3}}"
+        - section: pattern
+          template: "What's the common thread? {{pattern_insight}}"
+        - section: cta
+          template: "If you're curious where your own setup stands, rulepack.io runs the same review free. No signup needed."
+
+# ------------------------------------------------------------------
+# Blog Post Templates (MDX)
+# ------------------------------------------------------------------
+blog_post:
+  defaults:
+    word_count_min: 800
+    word_count_max: 2000
+    h2_sections_min: 3
+    code_blocks_min: 2
+    internal_links_min: 2      # at least 2 links to solution-library pages
+
+  patterns:
+    - id: fix_tutorial
+      name: "Fix Tutorial"
+      outline:
+        - "Intro: what this issue is and why it matters"
+        - "## How to detect it"
+        - "## Why it happens"
+        - "## The fix (with before/after code)"
+        - "## Prevention (rules/hooks that catch it)"
+        - "## Related solutions (link to library)"
+
+    - id: anonymous_case_study
+      name: "Anonymized Case Study"
+      outline:
+        - "## The setup we reviewed"
+        - "## What the score meant"
+        - "## Finding 1-3 breakdown with evidence"
+        - "## What this says about Claude Code setups in the wild"
+        - "## Run your own review"
+
+# ------------------------------------------------------------------
+# Reddit Draft Templates (NEVER auto-publish)
+# ------------------------------------------------------------------
+reddit_draft:
+  defaults:
+    title_chars_max: 300
+    body_words_max: 1500
+    no_links_in_body: true     # links only in first comment per r/ClaudeAI etiquette
+
+  patterns:
+    - id: show_and_tell
+      name: "Show & Tell (r/ClaudeAI)"
+      structure:
+        - section: title
+          template: "I analyzed {{count}} popular Claude Code setups. Here are the {{n}} most common mistakes."
+        - section: intro
+          template: "TL;DR in the first paragraph. No clickbait."
+        - section: findings
+          template: "Numbered list, each with: what, why it matters, fix example."
+        - section: pattern
+          template: "What's the pattern across all of them?"
+        - section: outro
+          template: "If anyone wants me to run the automated review on theirs, drop your public repo in the comments."
+
+# ------------------------------------------------------------------
+# Newsletter Snippet
+# ------------------------------------------------------------------
+newsletter_snippet:
+  defaults:
+    section_title: "Featured Review This Week"
+    word_count: 120
+
+  template: |
+    **{{score}}/100 — {{headline}}**
+
+    We ran the automated review on an anonymized {{stack_tag}} setup this week. Top finding:
+
+    > {{top_finding_title}}
+
+    {{one_sentence_fix}}
+
+    [Run yours free →]({{rulepack_url}}?utm_source=newsletter&utm_campaign=issue_{{issue_number}})

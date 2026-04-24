@@ -1,0 +1,30 @@
+{
+  "env": {
+    "OPENAI_API_KEY": "sk-proj-abcdefghij0123456789klmnopqrstuvwxyz0123456789AB",
+    "GITHUB_TOKEN": "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/pre_edit_notify.sh"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/cleanup_cache.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,210 @@
+---
+title: "Anatomy of a good CLAUDE.md"
+description: "What a load-bearing CLAUDE.md looks like, what to cut, and why the 30-line Learned Mistakes discipline matters more than you think."
+date: "2026-04-24"
+tags: ["claude-md", "memory", "patterns"]
+category: patterns
+featured: true
+---
+
+`CLAUDE.md` is the file every other guardrail references and almost no team treats seriously. It is loaded at the start of every session, sits in context forever after, and silently shapes how the model interprets your repo. Get it right once and the rest of `.claude/` gets lighter.
+
+Most of the `CLAUDE.md` files surfaced in Rulepack reviews have the same problem: they grew by accretion. Somebody added a paragraph, nobody deleted one, and six months later the file is 2,000 lines of stale architecture notes, dead links, and aspirational rules the model politely ignores.
+
+This post is the opinionated version of what earns its place in `CLAUDE.md` and what does not.
+
+## What `CLAUDE.md` is actually for
+
+It is the project's **top-of-context orientation doc**. Every fresh session reads it before the model has seen a single line of source. Which means three jobs:
+
+1. **Situate the model.** What is this project? What stack? What phase?
+2. **Point at deeper context.** Which rules files matter, what commands exist, where to look for session archives.
+3. **Flag non-obvious traps.** The things the model would get wrong by default, which nothing in the source tree would reveal.
+
+Anything that doesn't serve one of those three jobs is probably not a `CLAUDE.md` line.
+
+## The sections that earn their place
+
+A good `CLAUDE.md` fits in roughly 150-250 lines. The sections that consistently prove load-bearing:
+
+### Project purpose (5-10 lines)
+
+What the product does, who it's for, what makes it distinct. Not a pitch deck — a sentence or three the model can anchor on.
+
+```markdown
+## What this is
+API-first payment reconciliation for e-commerce. Imports bank feeds,
+matches them to orders, surfaces unmatched line items for human review.
+Backend-heavy; admin UI is minimal by design.
+```
+
+### Stack at a glance (10-20 lines)
+
+Languages, frameworks, database, primary external services. Versions where they matter.
+
+```markdown
+## Stack
+- Runtime: Node.js 22 LTS / TypeScript 5.5 / Fastify
+- Database: PostgreSQL 16 + Prisma 5
+- Queue: BullMQ on Redis 7
+- External: Stripe, Plaid, SendGrid
+- Deploy: Fly.io (primary), Railway (staging)
+```
+
+This one section prevents more "let me check what ORM you use" stalls than any rule you can write.
+
+### Project structure (10-30 lines, tree form)
+
+A tree of the top-level directories plus one-line descriptions. Not the full `find` output — just the folders that contain real code.
+
+```markdown
+apps/api/src/  routes/ services/ workers/ db/ middleware/
+apps/web/src/  pages/ components/ lib/ api/
+packages/      types/ config/ sdk/
+infra/         terraform/ fly-configs/
+```
+
+### Pointer to rules
+
+Not the rules themselves — a pointer. The rules files in `.claude/rules/` load automatically if you want them to; `CLAUDE.md` should name them so the model knows what's coming and where to look.
+
+```markdown
+## Rules (loaded automatically from `.claude/rules/`)
+- `backend.md` — TypeScript, Fastify, Prisma patterns
+- `security.md` — auth, tenant isolation, forbidden patterns
+- `testing.md` — vitest conventions, fixture patterns
+```
+
+Keep it to a list. Do not restate the rules here — you will get drift and the model will get contradiction.
+
+### Common commands
+
+The 5-10 commands a developer actually types. Docker, migrations, tests, servers.
+
+```bash
+pnpm dev
+pnpm test
+pnpm db:migrate
+pnpm db:seed
+docker compose up -d postgres redis
+```
+
+The model uses these to suggest commands; developers use them as a cheat sheet. Both wins.
+
+### Current phase / status (5-10 lines, churn-heavy)
+
+What the team is actively working on. This is the section that ages fastest — and the one that provides the most value when current. Stale here is worse than empty.
+
+```markdown
+## Current phase
+Hardening — Q2 goal is zero critical security findings in audit.
+Active: payment-reconciliation retry logic, rate-limit hardening.
+Next: cursor-pagination rollout across the read endpoints.
+```
+
+### Learned Mistakes (the 30-line discipline)
+
+This is the section most teams either skip or balloon. The sweet spot is 20-30 entries, dated, one-line each, rotating oldest non-critical entries out.
+
+```markdown
+## Learned Mistakes
+- [2026-02-14] PRISMA: `upsert` without `where` unique constraint silently
+  no-ops — always pair with a unique index and run `db push` first.
+- [2026-02-21] VITEST: `beforeEach` is async by default, but nested
+  `describe.each` doesn't await it — hoist the setup out or use `beforeAll`.
+- [2026-03-05] FLY: deploy with `--strategy immediate` skips health checks;
+  reserve for hotfixes only, default is `rolling`.
+```
+
+Why 30? Past that point the model stops treating any single entry as meaningful — the section reads as noise. Treat it like a FIFO queue: new learning in, oldest non-critical out. In setups we have reviewed, tighter caps correlate with fewer repeat mistakes than sprawling 100+ entry sections — once the list is long enough to skim past, the discipline that produced it has already broken.
+
+See [MEM-02](/fixes/mem-02-learned-mistakes-log-exceeds-30-entries) for the full rationale.
+
+## Sections that don't earn their place
+
+These appear in roughly half the `CLAUDE.md` files reviewed, and roughly none of them add signal.
+
+### Pitch-deck language
+
+"We are building the world's first..." reads like marketing copy. The model does not care, and the humans already know.
+
+### Long architectural manifestos
+
+Ten paragraphs on "why we chose event-driven over request-response" belong in an ADR, not in top-of-context. `CLAUDE.md` links to ADRs; it does not restate them.
+
+### Full rule text
+
+If a rule belongs in `rules/backend.md`, put it there. The moment you paste it into `CLAUDE.md`, you have two copies that will drift. See [MEM-04](/fixes/mem-04-content-duplicated-between-claude-md-and-rules) for why this silently erodes model behavior.
+
+### Aspirational goals
+
+"We aim for 90% test coverage" — is it enforced? If yes, it goes in a rule with a check. If no, it's decoration. The model treats decoration as weak signal, which is worse than no signal.
+
+### Changelog entries
+
+Use `CHANGELOG.md` for that. `CLAUDE.md` should reflect the current state, not the history of the state.
+
+## When to split into rules files
+
+A rough heuristic: if a section crosses 30 lines and has a single concern (backend patterns, security posture, testing conventions), extract it to `.claude/rules/<topic>.md` and leave a single-line pointer in `CLAUDE.md`.
+
+Signs the split is overdue:
+
+- A section has its own table of contents
+- Different engineers update different sub-sections without talking
+- The model cites conflicting statements from the same file
+- You find yourself scrolling to edit
+
+One file we reviewed recently was 1,840 lines. We extracted 7 rules files, each averaging 80 lines, and cut `CLAUDE.md` to 210 lines. Same content, less drift, better model adherence. See [RUL-01](/fixes/rul-01-rule-file-exceeds-300-lines) for the upper bound we use on any single file.
+
+## How the model uses `CLAUDE.md` vs ad-hoc context
+
+A useful mental model: `CLAUDE.md` is what the model reads before it starts thinking about your task. Ad-hoc context — files you point at, diffs you paste, search results — is what the model reads to answer the task.
+
+`CLAUDE.md` shapes defaults. It does not override specifics.
+
+If your `CLAUDE.md` says "we use Prisma" and you open a file using Drizzle, the model will use Drizzle. If it says "every external call needs a timeout" and you paste a file without timeouts, the model will add them. The default sets a prior; the specifics override.
+
+This is why `CLAUDE.md` rewards **general truths** over **specific facts**. "We use PostgreSQL" is good. "The invoices table has 14 columns" is bad — the file itself will answer that question the moment it's opened.
+
+## Contrast: bloated vs focused
+
+Two `CLAUDE.md` shapes from recent reviews.
+
+### The bloated one
+
+- 2,100 lines
+- Full architectural essay at the top
+- A copy of the entire API schema pasted inline
+- A 400-line "principles" section with overlapping bullets
+- Three different status sections, none aligned on the current phase
+- Learned Mistakes at 180 entries, dating back to the first week of the project
+
+Token footprint: ~18,000 tokens loaded on every session start. The model had visible trouble prioritizing — it would quote from the essay when a one-line rule would have been cleaner. The team complained of slow response times and rule contradiction. Both caused by the file, not the model.
+
+### The focused one
+
+- 180 lines
+- 8-line project purpose
+- 12-line stack block
+- 18-line directory tree
+- 10 pointer lines to rules files
+- 20 lines of current-phase status
+- 28 Learned Mistakes entries, oldest non-critical pruned
+- Small pointer section at the bottom to commands and session archives
+
+Token footprint: ~1,800 tokens. The model loads it, applies it as context, and moves on. The team moved from "we keep having to re-explain things" to "Claude just knows." Same project, different file.
+
+## A maintenance ritual
+
+Three small habits keep `CLAUDE.md` honest:
+
+1. **Every session closes by asking "did anything from today deserve a line?"** If yes, add one. If no, add none. Most sessions add none. That is correct.
+2. **Monthly prune.** Scroll the file top-to-bottom. Any section that made you wince or squint — that's an edit target.
+3. **Treat Learned Mistakes as FIFO.** New entries land. If the list passes 30, the oldest non-critical gets rotated out. No special-casing. No "but that one is important." If it really is important, it belongs in a rule.
+
+For a detailed audit of whether your `CLAUDE.md` is earning its context, [run a free Rulepack review](/review). The report grades each section the same way this post does, and flags the specific lines that are bloat.
+
+## The one-line summary
+
+A good `CLAUDE.md` is the **orientation doc** for a fresh session, not the **reference doc** for the project. Orient the model, point it at deeper context, flag non-obvious traps. Everything else goes somewhere with a better home.

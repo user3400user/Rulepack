@@ -1,0 +1,8 @@
+{
+  "model": "claude-opus-4-7",
+  "env": {
+    "REVIEW_BASE_URL": "${UNDEFINED_REVIEW_URL}",
+    "LOG_DIR": "${MISSING_LOG_ROOT}/rulepack"
+  },
+  "hooks": {}
+}

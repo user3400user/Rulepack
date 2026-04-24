@@ -1,0 +1,165 @@
+---
+title: "Cost guardrails for agentic loops"
+description: "Long-running Claude Code loops can burn real money fast. The five guardrails that stop the 3am cost spiral: caching, hook timeouts, model routing, budgets, and observability."
+date: "2026-04-24"
+tags: ["cost", "hooks", "patterns", "agents"]
+category: deep-dive
+featured: false
+---
+
+The first time you set Claude Code running in a loop, nothing dramatic happens. The second time, it finishes the task in eight minutes. The third time, it gets stuck on a flaky test and spends the night quietly retrying — and you wake up to a usage graph that looks like a staircase.
+
+We have seen this shape more than once in Rulepack reviews. Not a bug in Claude Code. Not a misbehaving agent. Just a loop whose stopping condition was weaker than the agent's willingness to keep trying. This post is the pre-mortem for that scenario and the five levers that would have stopped it five minutes in.
+
+## Where the money actually goes
+
+Before picking a lever, it helps to know which costs are elastic. Three sources of spend in a typical agentic loop:
+
+1. **Input tokens on every turn.** The full conversation history re-enters the context window on every model call. For a long loop, the per-turn input cost grows with the number of previous turns. Prompt caching flips this curve — more on this below.
+2. **Output tokens per turn.** Usually smaller than input, but a model that is "thinking out loud" or repeatedly regenerating a long plan can spike output.
+3. **Hook and subprocess wall-clock.** This is not direct model cost, but it is what turns a 10-minute loop into an overnight one — slow hooks gate the whole loop.
+
+The levers below each target one of these. Stack two or three and the worst-case cost of a runaway loop drops by an order of magnitude.
+
+## Lever 1 — Prompt caching (the only free lunch)
+
+The single highest-leverage cost intervention: prompt caching. The Anthropic API supports cache blocks on the stable parts of the input — system prompts, long reference documents, tool definitions — so repeated calls pay cache-read rates for the unchanged prefix instead of full input rates.
+
+Claude Code uses this under the hood for its system prompt, tools, and the parts of context that stay stable across turns. You benefit automatically as long as you avoid the anti-patterns:
+
+- **Don't shuffle your system prompt mid-session.** Every change to the stable prefix invalidates the cache. If you are using `--append-system-prompt`, keep it stable across invocations, not parameterised.
+- **Don't rewrite `CLAUDE.md` in the middle of a loop.** A hook that mutates `CLAUDE.md` on every iteration is the worst thing you can do to your cache hit rate. Orient the model up front; mutate elsewhere.
+- **Don't use `SessionStart` hooks that inject churning data.** A `SessionStart` hook that pastes current git status, open PRs, and the latest CI result bursts the cache every time any of those change. Keep session-start output short and stable enough to benefit from caching; put volatile data behind on-demand lookups the model performs when relevant.
+
+The flip side is also true: a well-designed loop reuses 80-95% of its input via cache. That is the difference between a loop you can leave running and one you watch like a hawk. If you are about to pick one lever from this post, make it this one.
+
+## Lever 2 — Hook timeouts
+
+The documented default timeout for command hooks in Claude Code is ten minutes. That is generous on purpose — some hooks legitimately run test suites — but it is also the lever behind the "loop that wouldn't die" failure mode.
+
+The scenario: a `PostToolUse` hook runs `pnpm test` after every edit. Normally it takes 90 seconds. On a flaky test, it hangs until the default timeout. If the loop is making edits in a tight cycle, you can burn hours in hook wall-clock, with the model patiently waiting each time. Every wait still counts as an active session.
+
+The fix is per-hook timeout overrides. Hook configuration accepts an explicit `timeout` field in seconds:
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".claude/hooks/format_and_check.sh",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Thirty seconds is plenty for a formatter and a type check. If the hook hangs beyond that, you would rather have it fail fast than wait out the default. Set the timeout to the 95th-percentile real duration of the hook plus a small margin, not to "as long as we can afford".
+
+The same principle applies to hooks that shell out to MCP servers. The `MCP_TIMEOUT` environment variable controls MCP server startup timeout — set it conservatively rather than letting it default to something you have not measured (`MCP_TIMEOUT=10000 claude` sets a 10-second server startup budget). For MCP tool output size, `MAX_MCP_OUTPUT_TOKENS` caps how much a single tool call can return before Claude Code warns; the default is 10,000.
+
+## Lever 3 — Model routing
+
+A loop that calls the most expensive model for everything is always paying too much. Most steps in a multi-step agent workflow are not reasoning-heavy — they are file-finding, string replacement, linting decisions, classification. Those are jobs a smaller, faster model handles at a fraction of the input+output cost.
+
+Claude Code has first-class support for per-skill and per-subagent model selection. Two levers:
+
+- **The `/model` and `/effort` commands** switch the active model and effort level mid-session. Useful for interactive work; less useful for a loop, because the operator is not in the chair.
+- **Skill and subagent frontmatter.** A skill's `model:` field overrides the session model for the duration of that skill's turn; a subagent definition can pin a model for all tasks routed to it.
+
+In a loop, the pattern that scales: one orchestrator skill running on the strongest model, several worker subagents routed to a faster, cheaper model. The orchestrator plans; the workers do narrow operations (read a file, grep for a pattern, apply a refactor) and return. You pay the expensive model's rate only for the planning turns.
+
+A concrete case we audited: a code-migration loop that initially called the strongest model for every step, including trivial grep-and-replace passes. Routing the grep-and-replace steps to a smaller model through a dedicated subagent cut cost roughly 4x on the same workload. The result was not detectably worse; the small model was always going to be fine for "find every import of X and replace with Y".
+
+## Lever 4 — Soft and hard budgets
+
+Rate-limit and cost-budget enforcement at the settings level is not something Claude Code exposes directly in `settings.json`. What it does give you is a first-class cost observation command and the hooks needed to wire up your own enforcement.
+
+A pragmatic pattern we see working in practice:
+
+1. Start each loop with a known-good baseline session cost (the operator checks `/cost`, which is aliased to `/usage` — shows session cost, plan usage limits, activity stats).
+2. Wire a `Stop` hook that parses the cost from `claude`'s structured log output and writes it to a file.
+3. Wire a `UserPromptSubmit` or `PreToolUse` hook that reads that file and exits with code 2 if the session cost has exceeded a configured hard budget.
+
+Exit code 2 on `UserPromptSubmit` rejects the prompt — the loop stops cleanly without the model getting another turn. Exit code 2 on `PreToolUse` blocks the specific tool call. Either is a reasonable circuit-breaker. Soft budgets can warn; hard budgets block.
+
+A sketch of the hard-budget hook:
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/cost_budget.sh
+# Reads current session cost from a local state file and blocks
+# tool use once a hard budget is exceeded.
+
+set -euo pipefail
+
+BUDGET_FILE=".claude/cost-state.json"
+HARD_LIMIT_USD="${HARD_LIMIT_USD:-5.00}"
+
+if [[ -f "$BUDGET_FILE" ]]; then
+  current=$(jq -r '.session_cost_usd // 0' <"$BUDGET_FILE")
+  if awk -v c="$current" -v b="$HARD_LIMIT_USD" 'BEGIN{exit !(c>b)}'; then
+    echo "Session cost $current exceeds hard budget $HARD_LIMIT_USD — aborting." >&2
+    exit 2
+  fi
+fi
+
+exit 0
+```
+
+The cost-state file is updated by your telemetry pipeline — either from Claude Code's own usage logs, from your API provider's cost endpoint, or from a `Stop` hook that records the delta per turn. Keep the state file local and machine-specific; do not commit it.
+
+The upshot: you do not need a cost-budget feature built into the CLI. You need `/cost` for visibility, a `Stop` hook for recording, and a `PreToolUse` or `UserPromptSubmit` hook that reads and decides. That is ten lines of shell per hook, and it will pay for itself the first time a loop misbehaves.
+
+## Lever 5 — Observability (the one you'll wish you had)
+
+The cheapest post-hoc finding in a post-mortem is "we had no idea what it was doing from 2am to 6am". Three low-effort observability patterns:
+
+- **`/cost` (alias `/usage`, `/stats`).** Works mid-session; shows session cost, plan usage limits, and activity stats. Get in the habit of running it at the start and end of any loop you intend to leave unattended.
+- **`Stop` audit trail.** The hook pattern from our [hook patterns post](/blog/claude-code-hook-patterns) — append a JSON line per turn with session id, timestamp, files touched. Add the turn's token counts if your telemetry pipeline has them. This is the difference between "something went wrong last night" and "the loop entered retry number 147 at 02:34 after the test harness started returning exit 2".
+- **Structured logs for hook output.** Send hook diagnostics to a file, not stdout. Claude reads stdout as tool-trace context; noisy stdout pollutes the turn. A single `.claude/hook.log` file aggregated across hooks makes after-the-fact reconstruction tractable.
+
+For providers that support it (Bedrock, Vertex, and the standard Anthropic API), dashboards at the provider level give you the final source of truth on spend. Wire a daily alert when daily spend crosses a threshold — the alert does not need to be clever, it needs to exist.
+
+## Pre-mortem: "the loop that wouldn't die"
+
+The case we have walked through teams most often, composited from a handful of real incidents:
+
+- A weekly code-hygiene loop runs overnight. It walks every package, asks the model to identify drift from conventions, and opens a PR for each.
+- On Thursday, a newly-added flaky test in one package starts failing intermittently.
+- The `PostToolUse` hook runs the package's test suite. No per-hook timeout. The flaky test sometimes hangs instead of failing — the hook waits out the default 10-minute timeout.
+- The loop's top-level stopping condition is "all drift issues addressed". The flaky test is now a new drift issue. The model tries to fix it, fails, retries, fails, retries.
+- No cost budget. No hard-stop hook. No alert on daily spend.
+- By morning, the loop has consumed roughly 40x its normal run's cost.
+
+Which of our five levers would have stopped this, and at what point?
+
+- **Caching** would not have saved this one — caching reduces per-turn input cost, but this loop was melting on wall-clock and retry count, not per-turn token size.
+- **A `PostToolUse` hook timeout of 60 seconds** would have detected the hang on the first flaky run, let the model see "tests timed out", and allowed it to decide the test infra was broken rather than the code.
+- **Model routing** would have reduced the per-step cost — not decisive alone, but compounding with everything else.
+- **A hard cost budget of $10** would have hit exit code 2 within an hour and halted the loop.
+- **Observability — a daily alert at $15** would have notified the operator two hours in, when intervention was cheap.
+
+Three of those five cost less than an hour to wire up. One of them — the hook timeout — was a single-line addition. The difference between the incident and the non-incident was the cheapest lever in the list.
+
+## The minimal pre-flight checklist
+
+Before running any Claude Code loop unattended:
+
+- [ ] Every hook has an explicit `timeout` field sized to its 95th-percentile real duration.
+- [ ] `MCP_TIMEOUT` is set if MCP servers are in the loop.
+- [ ] Non-reasoning steps are routed to a smaller model via subagent or skill frontmatter.
+- [ ] A `PreToolUse` or `UserPromptSubmit` hook checks a cost-state file and exits 2 over budget.
+- [ ] A `Stop` hook records per-turn cost to the same state file.
+- [ ] `/cost` has been run at the start of the loop and the baseline is noted.
+- [ ] The provider dashboard has a daily-spend alert wired up.
+
+None of this is new technology. It is all bolted together from hooks, settings, and observation commands that ship with Claude Code. The setup cost is measured in hours; the saved cost is measured in the difference between a well-behaved overnight loop and one you discover at 7am.
+
+Runaway loops are nobody's favourite to debug after the fact. The good news is that the guardrails that prevent them are also the guardrails that make every normal run cheaper — caching, fast hooks, model routing, bounded budgets, visibility. If you want a second pair of eyes on whether your loop setup would survive the pre-mortem above, [run a free Rulepack review](/review) and we will flag the levers you are leaving on the table.

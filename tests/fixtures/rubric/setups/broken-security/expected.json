@@ -1,0 +1,13 @@
+{
+  "description": "Security-focused broken setup. Expected findings across hooks, rules, and settings.",
+  "expected_findings": [
+    { "check_id": "SEC-01", "severity": "critical", "must_appear": true, "evidence_file": ".claude/hooks/pre_bash.sh" },
+    { "check_id": "SEC-02", "severity": "critical", "must_appear": true, "evidence_file": ".claude/hooks/pre_bash.sh" },
+    { "check_id": "SEC-04", "severity": "critical", "must_appear": true, "evidence_file": ".claude/rules/api.md" },
+    { "check_id": "SEC-06", "severity": "critical", "must_appear": true, "evidence_file": ".claude/settings.json" },
+    { "check_id": "HOK-01", "severity": "medium", "must_appear": false, "evidence_file": ".claude/hooks/pre_bash.sh" }
+  ],
+  "expected_score_range": [15, 45],
+  "min_findings_total": 3,
+  "max_findings_total": 8
+}

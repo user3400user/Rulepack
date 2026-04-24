@@ -1,0 +1,18 @@
+id: set-env-var-doctor
+title: /env-doctor slash command and hook for settings env-var references
+category: settings
+skill_level: intermediate
+stack_tags:
+  - agnostic
+addresses_checks:
+  - SET-03
+current_version: 1.0.0
+description: >
+  A shell script and `/env-doctor` slash command that scan `.claude/settings.json`
+  for `${VAR}` references inside the top-level `env` block and any `hooks.*.env`
+  block, and report which variables are undefined in the current shell or in a
+  `.env` file at the repo root. Non-blocking by default: prints a diagnostic to
+  stderr and exits 0 so a SessionStart wiring warns without breaking startup.
+  Ships with a `.env.example` template documenting the well-known Claude Code
+  environment variables (`ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`,
+  `CLAUDE_CODE_ENABLE_TELEMETRY`, `MCP_TIMEOUT`, etc.).

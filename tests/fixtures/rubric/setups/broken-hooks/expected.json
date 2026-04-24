@@ -1,0 +1,12 @@
+{
+  "description": "Hook that blocks without timeout, is not idempotent, has no logging, writes errors to stdout.",
+  "expected_findings": [
+    { "check_id": "HOK-02", "severity": "high", "must_appear": true, "evidence_file": ".claude/hooks/audit_edit.sh" },
+    { "check_id": "HOK-03", "severity": "medium", "must_appear": true, "evidence_file": ".claude/hooks/audit_edit.sh" },
+    { "check_id": "HOK-06", "severity": "low", "must_appear": true, "evidence_file": ".claude/hooks/audit_edit.sh" },
+    { "check_id": "SEC-01", "severity": "critical", "must_appear": false, "evidence_file": ".claude/hooks/audit_edit.sh" }
+  ],
+  "expected_score_range": [55, 85],
+  "min_findings_total": 3,
+  "max_findings_total": 8
+}

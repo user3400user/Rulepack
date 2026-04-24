@@ -1,0 +1,37 @@
+{
+  "name": "@rulepack/cli",
+  "version": "0.0.1",
+  "description": "Rulepack CLI — install and manage Claude Code setups",
+  "bin": {
+    "rulepack": "./bin/rulepack.js",
+    "rulepack-cli": "./bin/rulepack.js"
+  },
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "keywords": ["claude", "claude-code", "ai", "developer-tools", "setup"],
+  "license": "UNLICENSED",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "chalk": "^5.4.0",
+    "commander": "^12.1.0",
+    "inquirer": "^12.3.0",
+    "ora": "^8.1.1",
+    "tar": "^7.4.3",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/inquirer": "^9.0.7",
+    "@types/node": "^22.10.0",
+    "@types/tar": "^6.1.13",
+    "typescript": "^5.7.0",
+    "vitest": "^2.1.8"
+  }
+}

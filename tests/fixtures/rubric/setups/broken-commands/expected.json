@@ -1,0 +1,11 @@
+{
+  "description": "Commands without frontmatter, without examples, and colliding with built-in /review.",
+  "expected_findings": [
+    { "check_id": "CMD-01", "severity": "low", "must_appear": true, "evidence_file": ".claude/commands/deploy.md" },
+    { "check_id": "CMD-02", "severity": "low", "must_appear": true, "evidence_file": ".claude/commands/review.md" },
+    { "check_id": "CMD-03", "severity": "medium", "must_appear": true, "evidence_file": ".claude/commands/review.md" }
+  ],
+  "expected_score_range": [70, 90],
+  "min_findings_total": 2,
+  "max_findings_total": 6
+}

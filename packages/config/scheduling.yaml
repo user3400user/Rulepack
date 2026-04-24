@@ -1,0 +1,81 @@
+# Rulepack Publishing Schedule · 2026-04-25
+# Time slots for auto-publishing content assets. Jitter applied to avoid bot-detection.
+
+version: "0.1.0"
+timezone: "America/New_York"   # EST — targets US Dev-Audience peak hours
+
+# ------------------------------------------------------------------
+# Platform-specific optimal slots (based on public benchmark data)
+# ------------------------------------------------------------------
+platforms:
+  youtube_shorts:
+    weekday_slots: ["10:00", "15:00", "19:00"]
+    weekend_slots: ["11:00", "17:00"]
+    jitter_minutes: 90
+    daily_cap: 6               # YT Data API quota constraint (1600 units / upload)
+
+  twitter:
+    weekday_slots: ["09:00", "12:00", "15:00", "18:00"]
+    weekend_slots: ["10:00", "14:00"]
+    jitter_minutes: 45
+    daily_cap: 12              # X Elevated tier, realistic brand-account cadence
+
+  linkedin:
+    weekday_slots: ["08:00", "12:00", "17:00"]
+    weekend_slots: []          # LinkedIn weekend performance poor for B2B
+    jitter_minutes: 30
+    daily_cap: 2               # LinkedIn penalizes high-frequency company-page posts
+
+  tiktok:
+    # Draft-push workflow — times are when the asset lands in Drafts.
+    # Founder manually publishes in-app within 30min for native-reach multiplier.
+    weekday_slots: ["09:00", "14:00", "20:00"]
+    weekend_slots: ["11:00", "19:00"]
+    jitter_minutes: 60
+    daily_cap: 4
+
+  instagram:
+    weekday_slots: ["11:00", "17:00"]
+    weekend_slots: ["13:00"]
+    jitter_minutes: 45
+    daily_cap: 3
+
+  reddit:
+    # DRAFT ONLY — never auto-publish. Founder manually posts from approval queue.
+    weekday_slots: []
+    weekend_slots: []
+    jitter_minutes: 0
+    daily_cap: 0
+
+  blog:
+    # Sitemap-indexed SEO pages. Publish on-completion, no scheduling.
+    publish_immediately: true
+    daily_cap: 5               # Soft cap; avoid "AI spam" pattern flagging
+
+# ------------------------------------------------------------------
+# Content Mix per Week (target)
+# ------------------------------------------------------------------
+weekly_mix:
+  total_unique_assets: 8       # 5-10 range; hit the middle
+  video_shorts: 4
+  twitter_threads: 8
+  linkedin_posts: 2
+  blog_posts: 2
+  og_cards: 10                 # auto-generated for every completed review (separate from the 8)
+
+  # Meta-angle ratio (D10, flips after paying customer #3)
+  meta_content_share: 0.30
+
+# ------------------------------------------------------------------
+# Approval Session Cadence (Founder's time)
+# ------------------------------------------------------------------
+approval_sessions:
+  slots:
+    - day: "monday"           # Monday evening, after the protected day-job hours
+      time: "19:00"
+      duration_minutes: 20
+    - day: "thursday"
+      time: "19:00"
+      duration_minutes: 20
+  max_items_per_session: 30
+  skip_if_queue_below: 3

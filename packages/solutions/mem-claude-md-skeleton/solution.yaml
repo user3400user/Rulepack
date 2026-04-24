@@ -1,0 +1,17 @@
+id: mem-claude-md-skeleton
+title: Opinionated CLAUDE.md + Learned-Mistakes discipline
+category: memory
+skill_level: beginner
+stack_tags:
+  - agnostic
+addresses_checks:
+  - MEM-01
+  - MEM-02
+current_version: 1.0.0
+description: >
+  A starter CLAUDE.md that sets up the five memory blocks most projects need
+  (stack, structure, rules index, current state, Learned Mistakes), plus a
+  rule file enforcing the 30-entry cap on Learned Mistakes, plus a SessionEnd
+  hook that warns when the cap is exceeded so the user prunes in the same
+  turn. Reads SessionEnd payload from stdin per the real Claude Code hook
+  contract.
