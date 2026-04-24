@@ -1,17 +1,19 @@
-# Rulepack Status Snapshot — 2026-04-24 (end of Session N+2-prep)
+# Rulepack Status Snapshot — 2026-04-24 (end of Session N+3-polish)
 
 Run once per day until launch to reconcile against `MANUAL-TODO.md`.
 
 ## Repo
 
-- Files: 487 (tracked scope under apps/packages/supabase/tests/docs)
+- Files: 490 (tracked scope under apps/packages/supabase/tests/docs) — +3 new MDX posts + 1 new fixture .gitignore, net after pre-flight fix + 5 audit fixes
 - Packages: 6 (web, db, content-pipeline, cli, config, kits)
 - Tests: 33 test files
 - **Solutions shipped: 15 / 15 — W12 launch target HIT**
-- Blog MDX posts: 9 (seeded)
+- Blog MDX posts: **12** (9 seeded + 3 added this session)
 - Supabase migrations: 10
 - Rubric fixtures: 13 broken-* setups (W5 G-Acc minimum 10 exceeded)
-- Platform state: all 12 Tier-1 features live in code. R1-R8 + R-N+1 + R-N+1.5 + R-N+2-prep review passes clean (last 3 reviews: 0 CRITICAL; HIGH applied in-session)
+- `/fixes` enrichment: all 50 entries now at target depth (≥3 impact paragraphs + detectionNote + before/after code + ≥3 fixSteps + ≥2 verifySteps)
+- Platform state: all 12 Tier-1 features live in code. R1-R8 + R-N+1 + R-N+1.5 + R-N+2-prep + R-N+3-polish review passes clean (last 4 reviews: 0 CRITICAL; HIGH applied in-session)
+- Git: 5 commits on origin/main (`9af1d95` → `85f60f8`), pushed to github.com/user3400user/Rulepack
 - See `docs/sessions/` for full change log per session
 
 ## What's green (runnable today)
