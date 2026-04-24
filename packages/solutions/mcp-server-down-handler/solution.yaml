@@ -8,13 +8,6 @@ addresses_checks:
   - MCP-03
 current_version: 1.0.0
 description: >
-  A `check_mcp_health.sh` informational script that shells out to
-  `claude mcp list` and prints a compact table of `name | status |
-  last_error`, plus an `mcp-fallback.md` rule that tells Claude (and the
-  human operator) what to do when a server is unreachable: check
-  `MCP_TIMEOUT` (the only MCP timeout env var that exists in Claude
-  Code — there is no per-tool timeout env var and `.mcp.json` has no
-  server-level timeout field), run the built-in `/mcp` to see live
-  status, and keep an explicit list of which MCP tools the workflow
-  needs vs. which are optional. Script always exits 0 — informational
-  only.
+  Health script (`claude mcp list` wrapper) + fallback rule for the
+  `server-down` failure mode (MCP-03). Informational only — no hook —
+  so you can keep working when an optional MCP tool is unreachable.

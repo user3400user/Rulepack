@@ -9,11 +9,6 @@ addresses_checks:
   - HOK-03
 current_version: 1.0.0
 description: >
-  A reusable `_timeout_wrapper.sh` that users point their settings.json hook
-  command at; it exec's the real hook with a hard coreutils `timeout`
-  (default 5s, override via `RULEPACK_HOOK_TIMEOUT`) and a PID-based
-  lockfile so a still-running instance of the same hook short-circuits to
-  exit 0 instead of racing. Forwards the hook payload on stdin to the
-  wrapped script via `tee`. Exits with the wrapped script's exit code so
-  Claude Code's blocking semantics (exit 2) are preserved. Ships with an
-  example wrapped hook for reference.
+  Reusable wrapper that runs any hook under `timeout` + a PID lockfile
+  (HOK-02 + HOK-03). Forwards stdin and preserves the wrapped hook's exit
+  code so Claude Code's blocking semantics still apply.

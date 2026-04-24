@@ -34,10 +34,12 @@ if ! jq -e . "$settings" >/dev/null 2>&1; then
 fi
 
 # 2) Top-level key allowlist.
-# Source: https://code.claude.com/docs/en/settings — "Available settings" table.
-# We keep the list conservative; if you need a key that isn't here, add it and
-# cite the doc row. Unknown keys are blocked because Claude Code silently
-# ignores misspelled keys and users assume they took effect.
+# Primary source: https://code.claude.com/docs/en/settings — "Available settings" table.
+# Some keys live on feature pages instead of the monolithic settings table:
+#   - autoMemoryEnabled, claudeMdExcludes, autoMemoryDirectory → /docs/en/memory
+# When adding a key, cite the exact doc URL in the PR so future maintainers can
+# re-verify. Unknown keys are blocked because Claude Code silently ignores
+# misspelled keys and users assume they took effect.
 known_keys=(
   agent
   allowedChannelPlugins

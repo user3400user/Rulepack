@@ -61,11 +61,16 @@ status, statusline, stickers, tasks, theme, tui, upgrade, usage, voice
 ```
 
 Notable non-built-ins that people might *think* are built-in but aren't:
-`install`, `deploy`, `test`, `lint`, `commit`. Those are safe to claim.
+`install`, `deploy`, `test`, `lint`, `commit`, `app`, `bug`, `continue`,
+`android`, `ios`, `ship`. Those are safe to claim.
 
 Claude Code does ship the hyphenated commands `/install-github-app` and
 `/install-slack-app`, but plain `install` is not shipped on its own — so a
 custom `install.md` command is allowed.
+
+If you believe a word above actually IS a built-in (maybe a new shipped
+command since 2026-04-25), re-verify against `/docs/en/commands` and open
+a PR — the list is deliberately conservative to keep false-positives low.
 
 ## Verify
 

@@ -9,15 +9,6 @@ addresses_checks:
   - SEC-09
 current_version: 1.0.0
 description: >
-  Scans `.claude/**/*.md`, `.claude/**/*.json`, and `CLAUDE.md` for plaintext
-  secrets before a session starts. Catches Anthropic/OpenAI-style keys
-  (`sk-...`), GitHub PATs (`ghp_...`), AWS access keys (`AKIA...`), and
-  generic `api_key = "..."` / `password: "..."` / `token = "..."`
-  assignments — including values inside `settings.json`'s `env` block
-  (SEC-09). Ships with two entry points: a SessionStart hook that surfaces
-  every hit on stderr (exit 2 — Claude Code's `SessionStart` cannot actually
-  block the session on exit 2 per the hooks contract, so pair with a
-  pre-commit scanner for real blocking) and a standalone CI script (exit 1
-  for CI-step-failure signaling).
-  Hook reads the payload from stdin as JSON per the real Claude Code
-  contract — does not rely on any `CLAUDE_*` env vars.
+  SessionStart scanner + CI script that greps `.claude/`, `CLAUDE.md`, and
+  `settings.json`'s `env` block for plaintext secrets (SEC-04 + SEC-09).
+  Surfaces hits; pair with a pre-commit scanner if you need real blocking.

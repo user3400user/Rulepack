@@ -9,10 +9,6 @@ addresses_checks:
   - RUL-07
 current_version: 1.0.0
 description: >
-  A standalone `lint_rule_examples.sh` that checks every
-  `.claude/rules/*.md` for two reliable quality markers: RUL-02 at least
-  one concrete example (fenced code block, or an `## Example` / `###
-  Example` / `## Examples` section) and RUL-07 an anti-pattern section
-  (`## Anti-pattern` / `## Anti-patterns` / `## Avoid` / `## Don't` /
-  `## Bad`). Exits 1 with one line per violating file. Ships with a
-  reference rule that passes both checks.
+  CI script that verifies every `.claude/rules/*.md` has at least one
+  concrete example (RUL-02) and a named anti-pattern section (RUL-07).
+  Ships with a reference rule that passes both checks.
