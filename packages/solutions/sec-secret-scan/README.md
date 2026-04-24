@@ -108,10 +108,15 @@ echo "exit=$?"   # expect 0 on a clean repo, 2 if anything matches
 - The hook reads the payload from **stdin** as JSON. It does **not** rely on
   any `CLAUDE_*` env vars — those are not part of the real hook contract.
 - Exit 2 from `SessionStart` only surfaces stderr to the user; Claude Code
-  still starts the session. (The documented blocking events for exit 2 are
-  `PreToolUse`, `UserPromptSubmit`, and `Stop`.) This hook is therefore a
-  transcript-level warning, not an enforcement layer. For real blocking,
-  wire `gitleaks` or similar into a pre-commit hook AND a CI step.
+  still starts the session. Per the `Exit code 2 behavior per event` table
+  in `/docs/en/hooks`, the events that actually block on exit 2 include
+  `PreToolUse`, `UserPromptSubmit`, `Stop`, `SubagentStop`, `PreCompact`,
+  `Elicitation`, `ElicitationResult`, `PostToolBatch`, `TeammateIdle`,
+  `TaskCreated`, `TaskCompleted`, `ConfigChange`, and `WorktreeCreate`.
+  `SessionStart` (and every other observer-only event) just surfaces
+  stderr. This hook is therefore a transcript-level warning, not an
+  enforcement layer. For real blocking, wire `gitleaks` or similar into a
+  pre-commit hook AND a CI step.
 - The CI script exits 1 on any match so CI runners treat it as a normal
   failure. Wire it into a pre-commit or pipeline step that blocks merges.
 - False positives: anything where a 20+ char value happens to follow

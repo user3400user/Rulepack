@@ -53,8 +53,9 @@ so arguments work without any special handling:
 }
 ```
 
-Any PreToolUse / PostToolUse / UserPromptSubmit / Stop hook can be wrapped
-the same way — only the event name in the key changes.
+Any hook event — PreToolUse, PostToolUse, UserPromptSubmit, Stop,
+SessionStart, PreCompact, etc. — can be wrapped the same way; only the
+event name in the key changes.
 
 ## Configuration
 
@@ -74,14 +75,20 @@ Valid range: any positive integer (seconds).
 ## Exit-code semantics
 
 The wrapper preserves the wrapped script's exit code for every "normal"
-termination, so Claude Code's blocking rule (exit 2 from `PreToolUse`,
-`UserPromptSubmit`, or `Stop` blocks the action) still works. `SessionStart`
-exit 2 is documented as non-blocking — it only surfaces stderr to the user.
+termination, so Claude Code's per-event exit-2 contract still applies
+unchanged. Per the `Exit code 2 behavior per event` table at
+`/docs/en/hooks`, exit 2 blocks on `PreToolUse`, `UserPromptSubmit`,
+`Stop`, `SubagentStop`, `PreCompact`, `Elicitation`, `ElicitationResult`,
+`PostToolBatch`, `TeammateIdle`, `TaskCreated`, `TaskCompleted`,
+`ConfigChange`, and `WorktreeCreate`. Observer-only events (`PostToolUse`,
+`Notification`, `SessionStart`, `SessionEnd`, `CwdChanged`, `FileChanged`,
+`PostCompact`, `SubagentStart`, and the various `*Failure` / `*Denied`
+variants) merely surface stderr — exit 2 is not treated as a block.
 
 | Wrapped script exit | Wrapper exit | Effect (event-dependent) |
 |---|---|---|
 | 0 | 0 | Action proceeds |
-| 2 | 2 | Blocks PreToolUse / UserPromptSubmit / Stop. Non-blocking but stderr-surfaced on SessionStart / PostToolUse / others |
+| 2 | 2 | Blocks on the ~15 events the docs list as honoring exit 2; on observer-only events the stderr is simply shown |
 | 1, 3+ | same | Non-blocking error; first stderr line shown in transcript |
 | killed by timeout | 1 | Demoted from 124/137 so it's not mistaken for a block |
 

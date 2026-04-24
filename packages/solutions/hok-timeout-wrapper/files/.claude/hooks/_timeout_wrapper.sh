@@ -24,8 +24,11 @@
 #     transient race.
 #   - If `timeout` fires, the wrapped script is killed. Exit code 124 from
 #     `timeout` is remapped to 1 so Claude Code never mistakes a hung hook
-#     for an intentional exit-2 (exit 2 blocks only on PreToolUse,
-#     UserPromptSubmit, and Stop per the Claude Code hooks contract).
+#     for an intentional exit-2. (Per /docs/en/hooks 'Exit code 2 behavior
+#     per event' table, exit 2 blocks on PreToolUse, UserPromptSubmit,
+#     Stop, SubagentStop, PreCompact, Elicitation, PostToolBatch, and
+#     several teammate/task/config events; it's ignored on observer-only
+#     events like PostToolUse, SessionStart, Notification, etc.)
 #   - Otherwise, exits with the wrapped script's own exit code so its
 #     event-specific exit-code semantics pass through unchanged.
 
