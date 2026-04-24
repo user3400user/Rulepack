@@ -1,0 +1,303 @@
+---
+title: "CLI tokens done right"
+description: "How to manage credentials Claude Code's hooks, MCP servers, and scripts need — without leaking them. The settings.json trap, the .mcp.json trap, the real patterns, and what to do when you have already committed a token."
+date: "2026-04-24"
+tags: ["security", "credentials", "mcp", "hooks"]
+category: patterns
+featured: false
+---
+
+Claude Code's hooks, MCP servers, and scripts almost always need credentials. GitHub tokens, Anthropic API keys, database passwords, bearer tokens for internal services. Those credentials have to live somewhere the CLI can reach. The half-right choice — inline them in the config the team shares — is the most common finding in Rulepack reviews of setups more than a few weeks old.
+
+## The two traps
+
+Two files in a Claude Code setup invite credential leaks, and both do it politely.
+
+### Trap 1: `settings.json` env block
+
+`.claude/settings.json` is team-shared. The docs are explicit: "`.claude/settings.json` for settings that are checked into source control and shared with your team." It has an `env` block. The `env` block accepts string values. Nothing stops you from writing:
+
+```json
+{
+  "env": {
+    "ANTHROPIC_API_KEY": "sk-ant-api03-live-key-goes-here"
+  }
+}
+```
+
+Nothing stops you, so it happens. Once that commit lands, the key is in the repo, the mirrors of the repo, every developer's fork, every CI cache, and whatever backup system your forge runs. Rotating the key is the only real fix, and rotation is annoying enough that teams procrastinate past the point where the leak has already been crawled.
+
+The correct pattern: `settings.json` env block holds non-secret tuning. Telemetry toggles, log level, feature flags. Never a credential. If your team's `settings.json` has a field whose name contains `KEY`, `TOKEN`, `SECRET`, or `PASSWORD` with a real-looking value, treat it as a breach until proven otherwise. This is [SEC-09](/fixes/sec-09-credentials-in-settings-json-env-block) in the rubric.
+
+For personal-only values, Claude Code writes `.claude/settings.local.json` and gitignores it by creation. Per the docs: "Claude Code will configure git to ignore `.claude/settings.local.json` when it is created." That file is the right home for developer-specific overrides. It is not a credential store, but it will not leak the way `settings.json` will.
+
+### Trap 2: `.mcp.json` server entries
+
+`.mcp.json` lives at project root and is explicitly designed to be committed. From the docs: "Project-scoped servers enable team collaboration by storing configurations in a `.mcp.json` file at your project's root directory. This file is designed to be checked into version control."
+
+Committed, team-shared, and accepting `headers` values that look a lot like a natural place to put a bearer token. You can guess the failure mode.
+
+```json
+// DO NOT do this
+{
+  "mcpServers": {
+    "internal-api": {
+      "type": "http",
+      "url": "https://mcp.internal.example.com",
+      "headers": {
+        "Authorization": "Bearer gho_livetoken_oops"
+      }
+    }
+  }
+}
+```
+
+The fix is supported natively: env var expansion inside `.mcp.json`. The docs spell out the syntax: "`${VAR}` — Expands to the value of environment variable `VAR`" and "`${VAR:-default}` — Expands to `VAR` if set, otherwise uses `default`." Expansion happens before the MCP server starts, so the credential never lives in the file:
+
+```json
+{
+  "mcpServers": {
+    "internal-api": {
+      "type": "http",
+      "url": "https://mcp.internal.example.com",
+      "headers": {
+        "Authorization": "Bearer ${INTERNAL_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+The rest of this post is about where `INTERNAL_MCP_TOKEN` should actually come from.
+
+## The three layers
+
+Pick the simplest one that fits your team's size and threat model.
+
+### Layer 1: `.env` file, local only
+
+For a solo developer or a small team where everyone sets up their own machine, a `.env` file at project root, gitignored, loaded before you start the CLI.
+
+```bash
+# .env — gitignored, never committed
+export INTERNAL_MCP_TOKEN="gho_actual_value"
+export ANTHROPIC_API_KEY="sk-ant-actual-value"
+export DATABASE_URL="postgres://user:pass@localhost/dev"
+```
+
+A launcher that loads it:
+
+```bash
+#!/usr/bin/env bash
+# scripts/cc — project-local launcher
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+if [[ -f .env ]]; then
+  set -a; source .env; set +a
+fi
+exec claude "$@"
+```
+
+The crucial bits:
+
+- `.env` is in `.gitignore`. Verify: `git check-ignore .env` should print `.env`. If it does not, you have not gitignored it.
+- Provide a checked-in `.env.example` with variable names and empty values so a new developer knows what they need.
+- `.env` never gets referenced from `settings.json`. It gets loaded into the shell; the shell runs `claude`; `claude` sees the env; the config references the env.
+
+Layer 1 is enough for most solo-dev cases. It stops being enough the moment you need rotation, audit, or revocation.
+
+### Layer 2: OS keychain
+
+For a single developer on a persistent machine who wants credentials to survive reboots without a plaintext file. macOS has Keychain, Linux has Secret Service via `libsecret`, Windows has Credential Manager.
+
+macOS:
+
+```bash
+# One-time store
+security add-generic-password -a "$USER" -s "claude-internal-mcp-token" -w
+
+# In your launcher:
+export INTERNAL_MCP_TOKEN=$(
+  security find-generic-password -a "$USER" -s "claude-internal-mcp-token" -w
+)
+```
+
+Linux with `secret-tool`:
+
+```bash
+secret-tool store --label="Claude internal MCP" service claude token internal-mcp
+export INTERNAL_MCP_TOKEN=$(secret-tool lookup service claude token internal-mcp)
+```
+
+The secret is encrypted at rest, tied to your OS login, not visible to other processes unless they have explicit access. An unlocked keychain is still scriptable — that is the point — so this is not a defence against malware on the same user account. It is a defence against casually-grepped plaintext files and accidental commits.
+
+### Layer 3: Team secret manager
+
+Once more than one person needs the same credential, it has to live somewhere other than any individual's machine. Three tools cover the common patterns.
+
+**SOPS** encrypts the values in a checked-in file using a key the team shares via age, KMS, or PGP. The encrypted file goes in git; the key does not.
+
+```bash
+# secrets/claude.enc.env — committed, encrypted
+INTERNAL_MCP_TOKEN=ENC[AES256_GCM,data:...]
+
+# Launcher
+set -a
+eval "$(sops -d secrets/claude.enc.env)"
+set +a
+exec claude "$@"
+```
+
+**1Password CLI** keeps secrets off disk entirely:
+
+```bash
+export INTERNAL_MCP_TOKEN=$(op read "op://Private/Claude Internal MCP/password")
+exec claude "$@"
+```
+
+**Doppler** does the same with an injected-env workflow:
+
+```bash
+doppler run -- claude
+```
+
+All three share a property: the credential is named in the committed config (`${INTERNAL_MCP_TOKEN}`), but the source of truth is off the repo. Rotation is "update the secret in the manager"; every team member's next launch picks up the new value with no coordinated commit.
+
+Layer 3 is the right default the moment the team exceeds one.
+
+## Where hook scripts fit
+
+Hooks sometimes need credentials too — a `Stop` hook that posts to a webhook, a `PreToolUse` that hits a secrets-scanner. The same layering applies with one sharpening: do not pass the credential as an argument in `settings.json`. Arguments land in process listings (`ps`, `/proc/*/cmdline`) and get captured by anything watching the process tree.
+
+```json
+// Bad — credential in process args
+{
+  "hooks": {
+    "Stop": [{
+      "hooks": [
+        { "type": "command",
+          "command": ".claude/hooks/notify.sh --token gho_value" }
+      ]
+    }]
+  }
+}
+```
+
+```json
+// Good — hook reads the env the parent exported
+{
+  "hooks": {
+    "Stop": [{
+      "hooks": [
+        { "type": "command", "command": ".claude/hooks/notify.sh" }
+      ]
+    }]
+  }
+}
+```
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/notify.sh
+set -euo pipefail
+: "${NOTIFY_WEBHOOK_TOKEN:?NOTIFY_WEBHOOK_TOKEN is not set}"
+
+input=$(cat)  # JSON payload on stdin — the hook contract
+curl --max-time 5 -sS \
+  -H "Authorization: Bearer ${NOTIFY_WEBHOOK_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "$input" \
+  "$NOTIFY_WEBHOOK_URL" >/dev/null
+```
+
+`${VAR:?msg}` fails loudly if the variable is unset — the hook refuses to run silently without the credential rather than sending unauthenticated requests. For the full stdin-JSON contract every command hook uses, see [the hooks cheatsheet](/blog/the-claude-hooks-cheatsheet).
+
+## Validation
+
+A grep pass that catches most of the damage:
+
+```bash
+# From the repo root
+git grep -nE '\b(sk-ant-|ghp_|gho_|xoxb-|AKIA|-----BEGIN )' \
+  -- ':!*.example' ':!*.md' ':!docs/*'
+```
+
+For `settings.json` specifically:
+
+```bash
+jq '.env // {} | keys[]' .claude/settings.json 2>/dev/null \
+  | grep -iE '(key|token|secret|password)' && {
+    echo "settings.json has secret-shaped env keys" >&2
+    exit 1
+  }
+```
+
+Fail the build if anyone reintroduces a credential name, even if the value is empty.
+
+## When it has already been committed
+
+The order matters. Get this wrong and you leak the credential for longer than necessary.
+
+### Step 1: Rotate first
+
+Do not remove the token from git history first. Rotate at the provider. An attacker who has already scraped your repo — GitHub's public repo feed, Sourcegraph, Common Crawl, all of which crawl new commits in minutes — already has the value. The only control you still have is invalidating it.
+
+- **Anthropic** — console settings, rotate, update your secret manager, redeploy.
+- **GitHub PAT** — revoke, issue a new one with minimum scopes.
+- **GitHub App private key** — regenerate via App settings if the key itself leaked. Installation tokens expire in an hour; the private key that signs them does not.
+- **Slack tokens** — revoke via admin or `apps.revoke`.
+- **Internal services** — rotate through your secret manager.
+
+Rotate, update, confirm services are healthy against the new credential, then move on.
+
+### Step 2: Remove from history
+
+Only after the old credential is dead at the provider.
+
+```bash
+# git filter-repo — the supported successor to filter-branch
+git filter-repo --replace-text <(echo 'sk-ant-api03-live-key==>REDACTED')
+```
+
+Or BFG Repo-Cleaner for simpler cases:
+
+```bash
+bfg --replace-text passwords.txt my-repo.git
+cd my-repo.git && git reflog expire --expire=now --all && git gc --prune=now --aggressive
+```
+
+Both rewrite history. That rewrite has to propagate. Everyone with a clone needs to re-clone or rebase. The forge needs to accept a force-push. CI caches may need to be cleared.
+
+### Step 3: Communicate
+
+The team needs to know: a credential was rotated, history was rewritten, what leaked, how long it was exposed, whether any action was taken on it.
+
+### Step 4: Prevent recurrence
+
+Add the validation grep as a pre-commit hook, or enable forge-native secret scanning. A minimal pre-commit:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+if git diff --cached | grep -nE \
+  '\b(sk-ant-|ghp_|gho_|xoxb-|AKIA|-----BEGIN )' >/dev/null; then
+  echo "Refusing commit: secret-shaped string in staged diff." >&2
+  exit 1
+fi
+```
+
+Pair this with a `PreToolUse` hook that scans staged diff on `git commit`, and you have defence in depth: one gate at the agent layer, one at the filesystem layer, one at the forge layer.
+
+## The working default
+
+For most teams:
+
+- `settings.json` holds tuning, not secrets.
+- `.mcp.json` references env vars with `${VAR}` expansion.
+- Local dev uses `.env` (gitignored) or keychain.
+- Teams of two or more use SOPS, `op`, or Doppler.
+- Hook scripts read credentials from env, check they exist, fail loudly if not.
+- Every repo has a pre-commit grep for secret-shaped strings.
+- Rotation happens before history rewrite, not after.
+
+The clean version is "nothing with a `_KEY`, `_TOKEN`, `_SECRET`, or `_PASSWORD` suffix belongs in a committed file." Getting that one rule right prevents the worst category of outage before it ships. If you want a check on whether your setup matches, [run a free review](/review).

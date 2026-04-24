@@ -1,0 +1,111 @@
+---
+title: "When the review engine is wrong"
+description: "An honest look at where Rulepack's Claude-Code setup-audit engine still misses and false-positives — LLM-judge drift, rubric gaps, evidence-validator blind spots — and why Pro keeps a human in the loop for the cases the engine cannot settle."
+date: "2026-04-24"
+tags: ["review", "transparency", "patterns"]
+category: deep-dive
+featured: false
+---
+
+Every review tool is wrong some of the time. The ones worth using will tell you where. This is that post for Rulepack's Claude-Code-setup audit — the categories of finding we have watched the engine miss, the kinds of false positive that still slip through, and the design choices that keep the paid [Pro tier](/pro) human-in-the-loop for the cases the engine cannot confidently settle.
+
+Nothing in this post is marketing. If you are evaluating Rulepack against a hand-review, these are the failure modes we would want you to stress-test against.
+
+## What the engine actually does
+
+When you [submit a setup for review](/review), the engine walks the `.claude/` directory, the `settings.json`, any `.mcp.json`, and any `CLAUDE.md` files. For each artefact it runs two passes:
+
+1. **Deterministic validators** — JSON schema checks, bash lint, regex scans for known anti-patterns, static analysis of hook scripts. These find the obvious issues.
+2. **LLM-judge rubric pass** — for each applicable rubric item (50 in the current rubric set, across 8 categories), an LLM judges whether your setup matches the anti-pattern, with evidence citations required: a file path plus a snippet the finding references.
+
+A finding is only surfaced if both gates pass — the rubric matched with sufficient confidence, and the evidence validator confirmed the cited snippet exists in the submitted files. Every visible finding is grounded. That grounding is the floor. Whether the finding is right is where things get interesting.
+
+## Failure mode 1: LLM-judge non-determinism
+
+The rubric pass uses an LLM, and LLMs are not deterministic at the millisecond level. Run the same submission through twice and you will occasionally see a finding appear in one run and not the other. The variance is small — in our internal benchmark against the frozen fixture set, findings differ in about 2-4% of runs — but it is not zero.
+
+Where this hurts most: borderline findings. A hook that is "probably too broad" but not unambiguously broken. A `CLAUDE.md` that is "somewhat long" but not clearly bloated. The judge calls it one way most of the time and the other way a meaningful minority of the time.
+
+What we do about it:
+
+- **Temperature is pinned low** for the judge — predictable enough that re-runs are usually stable.
+- **Every finding requires a structured evidence block** (file + line range + verbatim snippet). If the judge cannot produce the evidence block, the finding is dropped, even if the judge "wanted" to flag it. This turns low-confidence hallucinations into silent drops rather than false positives.
+- **Frozen fixtures** run on every engine change. A rubric change that moves a fixture's findings without an intentional reason fails CI.
+- **The Pro tier adds a human reviewer** who re-runs the engine and cross-checks findings in the grey zone.
+
+What we do not do: hide the variance. If you re-run a free review and get a slightly different finding list, that is the honest behaviour of a rubric-driven LLM judge.
+
+## Failure mode 2: Rubric coverage gaps
+
+The rubric is finite. Every anti-pattern we score against had to be noticed in a real setup, codified into a rubric item with a fixture that demonstrates it, and shipped. New failure modes exist in the world before they exist in the rubric.
+
+A recent example: a Claude Code release changed how memory imports resolved `@file.md` references. A setup that relied on `@`-mentions to short-cut context loading worked fine for months, then started producing "file not found" noise after a CLI bump. The engine did not flag this — there was no rubric item for it yet. Two users independently reported the symptom before we wrote the fixture.
+
+The honest tells that the engine is behind:
+
+- **You are on a CLI version newer than the rubric baseline.** Every report footer lists the rubric version and the earliest CLI it was validated against. If the gap is more than two minor versions, treat the audit as "probably mostly right".
+- **You use a feature conspicuously absent from the report.** If you have twelve MCP servers and the report names only three, the rubric likely has coverage for those three's transports and auth patterns and nothing else.
+- **The report is unusually short.** Zero findings on a small, well-tuned setup is possible. Zero findings on a 40-file `.claude/` with five hooks and three MCP servers is statistically unlikely and more often indicates the rubric did not have the right lens.
+
+What we do about it: every paid review feeds the rubric-feedback corpus. When a Pro reviewer flags "the engine missed X", the next rubric release ships a fixture for X.
+
+## Failure mode 3: Evidence-validator blind spots
+
+The evidence validator's job is to prevent the LLM judge from inventing file paths or misquoting snippets. It works by string-matching the cited evidence against the actual file contents. That is a narrow job, and it does it well for the cases it was designed for. It does not defend against a handful of sharp edges.
+
+**Transposed findings.** The judge can correctly identify "there is a `PreToolUse` hook that shells out to a network service" but cite evidence from the wrong hook file when two similar ones exist. Reports occasionally reference `post_tool_use.sh` when the issue is in `pre_tool_use.sh`. If a finding's described behaviour does not match the cited file's actual content, treat it as "real issue, look harder for it" rather than as a hallucination.
+
+**Symlink-driven misses.** If `.claude/hooks/` is a symlink into a shared `~/dotfiles/claude-hooks/`, the engine reads the target but reports the symlink path. The finding is correct; the actionable path is not the one printed. Fix by submitting with symlinks resolved.
+
+**Whitespace-only anti-patterns.** A hook script that is technically valid bash but has alignment-destroying drift will sometimes be quoted with normalised whitespace in the report. The issue is real; the snippet looks cleaner than the file.
+
+None of these are security issues and none invalidate findings on aggregate. They are the edges of a validator that prefers strict string matching over loose heuristic matching — the alternative would be hallucinated evidence that points at lines that do not exist.
+
+## Failure mode 4: Context the engine cannot see
+
+The engine reviews what you submit. What it does not see:
+
+- **Your actual prompts.** A hook that looks over-aggressive on paper might be calibrated exactly right for the way your team prompts Claude.
+- **Your runtime.** A 3-second `PostToolUse` hook is flagged as slow by default. If your team runs Claude in batch-overnight mode where 3 seconds is invisible, the finding is accurate but irrelevant.
+- **Your threat model.** An unauth'd MCP server bound to loopback is flagged. If your team is disciplined about never exposing loopback outside a local dev VM, the finding is overcautious. If you routinely SSH-forward, the finding is important.
+
+The rubric defaults err on the side of flagging. It is cheaper to dismiss a finding that does not apply than to miss one that does. We would rather false-positive on "this could matter" than false-negative on "you are exposed". This is where human judgement earns its keep.
+
+## False positives we have shipped
+
+Specific anti-findings, to calibrate expectations:
+
+- **"Hook prints to stdout — may pollute context."** Sometimes the stdout *is* the intended interface (a `SessionStart` that emits a project brief). The engine flags it as potential pollution. If you wrote the hook to inject context, dismiss.
+- **"CLAUDE.md exceeds 500 lines."** A 700-line `CLAUDE.md` in a project with deep domain context can be the right length. The threshold is heuristic, not a law.
+- **"PreToolUse hook with long runtime."** If the hook runs a static type check on `Bash` edits and that is deliberate, the runtime is a feature.
+- **"MCP server lacks auth."** If the server is local stdio, auth is irrelevant — the transport is the boundary. The engine knows this for stdio servers; it occasionally flags loopback HTTP servers the same way.
+
+The report's explanation block is designed to make dismissal easy. A clean review is not the goal. An informed one is.
+
+## Why Pro is human-in-the-loop
+
+The engine will tell you about the findings it has high confidence in. Pro exists for the ones it does not.
+
+When the rubric judge produces a finding with confidence in the middle band — the zone where re-runs would disagree, or the rubric item has known edge cases, or impact depends on context the engine cannot see — the Pro flow adds four things:
+
+1. **A reviewer re-runs the engine and reads the raw judge transcripts** — not just surfaced findings, but the ones that almost surfaced, with reasoning shown.
+2. **The reviewer reads the submitted setup directly** and validates that each finding matches the file's actual structure, not just the cited snippet.
+3. **The reviewer can dismiss findings at the report level** with a one-line rationale shipped alongside the report.
+4. **The reviewer can add findings the engine missed**, with the same evidence contract. These become rubric-feedback input for the next release.
+
+This is deliberately un-glamorous work. It is the part of code review that machines are worst at — knowing what does not matter in context.
+
+## How to read a free review
+
+If you are calibrating your trust in each finding:
+
+- **Critical findings with evidence blocks** — trust these. The evidence contract is strict.
+- **Medium findings with evidence blocks** — trust the direction, verify the specifics. The issue exists; the citation might be off by one.
+- **Findings without a direct evidence citation** — rare, but they exist (rubric items that fire on structural absence). Treat these as prompts to check, not as definitive calls.
+- **Empty sections** — do not read as "clean". Read as "no rubric item fired, meaning either the area is fine or the rubric does not cover it". Check [the fixes index](/fixes) for items in that area.
+
+If a finding feels wrong, run the engine again. If it disappears, it was borderline. If it persists, the evidence is probably pointing at something real even if the label does not quite fit.
+
+We aim for high precision on Critical findings, acceptable recall on Medium, and lower recall on Low — we prefer to surface fewer nitpicks than to overwhelm the report. We do not target 100% on anything. A review tool that never says "I don't know" is lying to you.
+
+If you want to put the engine through its paces, [submit a setup for review](/review). Dismiss anything that does not fit your context. What remains is the signal.

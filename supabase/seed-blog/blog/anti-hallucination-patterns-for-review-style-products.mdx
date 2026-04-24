@@ -1,0 +1,173 @@
+---
+title: "Anti-hallucination patterns for review-style products"
+description: "How review-style products defend their own output against LLM hallucinations. Evidence-first schemas, double-gate anonymization, reviewer-fabrication verification, frozen snapshot tests, and the red flag of 'it sounded right'."
+date: "2026-04-24"
+tags: ["patterns", "review", "ai", "architecture"]
+category: patterns
+featured: false
+---
+
+Any product whose output is a structured set of claims about a user's code or configuration has the same failure mode: the model sounds confident about a line that is not actually there. Review tools, auditors, refactor suggesters, and PR summarisers all face it. When the output is presented as authoritative, a single hallucinated file path, fabricated function name, or invented config field erodes trust faster than any actual false negative.
+
+This is the design-pattern set we use in Rulepack's own pipeline and which most review-style products should be implementing, whether they call it that or not.
+
+## The shape of the problem
+
+A review-style product has an LLM in the loop somewhere. The LLM is good at producing plausible English about code. It is bad at being a precise oracle about the code it just read. The gap between "plausible" and "precise" is where hallucinations live:
+
+- A finding that cites `src/auth/login.ts:47` when the issue is at line 63, in a different file, or does not exist.
+- A summary that describes behaviour the code does not exhibit.
+- A recommendation that references a function name the codebase does not contain.
+- A citation that quotes a snippet which is almost-but-not-quite what the file says.
+
+None of these are bugs the LLM is trying to introduce. They are the natural behaviour of a probabilistic model being asked to produce output beyond its epistemic reach. The fix is not "better prompts". The fix is an architecture that makes hallucinations impossible to ship undetected.
+
+## Pattern 1: Evidence-first output schemas
+
+The cheapest pattern, and the one that prevents the widest range of failures, is making evidence a required field in the structured output.
+
+A bad review-finding schema:
+
+```typescript
+type Finding = {
+  severity: "critical" | "medium" | "low";
+  title: string;
+  explanation: string;
+  recommendation: string;
+};
+```
+
+A defended one:
+
+```typescript
+type Finding = {
+  severity: "critical" | "medium" | "low";
+  title: string;
+  explanation: string;
+  recommendation: string;
+  evidence: {
+    file: string;         // must exist in the submitted tree
+    line_start: number;   // within the file's line count
+    line_end: number;     // >= line_start, <= file's line count
+    snippet: string;      // must match file[line_start..line_end] verbatim
+  };
+};
+```
+
+The schema-level change looks small. What it produces is a finding that cannot be surfaced unless it comes with a location and a snippet that pass a deterministic validator reading the actual file. If the model "wants" to raise a vague concern without a location, the validator drops the finding.
+
+Three design decisions matter:
+
+- **Evidence is a required, structured field, not a free-text appendix.** The LLM cannot substitute "see the file" for real coordinates. The schema refuses.
+- **The validator is deterministic bash or straight Python, not another LLM.** Do not check an LLM's homework with another LLM at the evidence layer — it introduces a second layer of hallucination. String-match the snippet against the file and call it done.
+- **Validation failure is a silent drop, not a warning.** If the evidence block does not pass, the finding does not ship. The user should never see "we tried to flag something but could not prove it".
+
+The effect on perceived quality is non-linear. Users who can click a finding and see the exact line forgive a lot of imprecision. Users who read a vague finding with no coordinates trust the next one less.
+
+## Pattern 2: Double-gate anonymization
+
+Review-style products often have a second LLM pipeline — the content pipeline that turns findings into a readable report, or a customer interview into a case study, or an issue into a blog post. This is where hallucinations about names, companies, and numbers slip in.
+
+The failure mode: a public-facing case study is drafted from a customer's private review report. The drafting model sees "Team Alpha, 80 engineers, Python/Django" and writes about that. On re-drafting for length, it helpfully adds "based in Amsterdam" — a detail nobody gave it. The model does not know this is wrong; it pattern-matches what a case-study paragraph usually contains.
+
+A double-gate pipeline structurally prevents this:
+
+1. **Gate 1: anonymise first.** Run raw content through a stripping pass that replaces every named entity (people, companies, specific versions, exact numbers) with typed placeholders: `[COMPANY]`, `[PERSON]`, `[FRAMEWORK]`, `[HEADCOUNT]`. Regex on a list, plus an LLM assist for proper nouns that lack a pattern.
+2. **Gate 2: generate from placeholders.** The drafting model only sees the placeholder version. It writes `[COMPANY]'s [HEADCOUNT]-engineer team`. It cannot hallucinate specifics because it has none to work from.
+3. **Re-hydrate at the last step.** A deterministic pass swaps placeholders back for the allowlisted values from the source.
+
+The key insight: the drafting LLM should never have access to the specifics it might fabricate around. If it has "Amsterdam" in its context, a percentage of drafts will include "Amsterdam" somewhere the source never did. If it has `[CITY]`, it will either leave the placeholder (which the rehydration fills or deletes) or write around it.
+
+This is also why our [case study posts](/blog/claude-directory-guardrails-case-study) describe customers in broad strokes — the drafting model literally cannot know more than the broad strokes.
+
+## Pattern 3: Reviewer-fabrication discipline
+
+The sharpest failure mode is the reviewer who claims X without checking X. An LLM reviewer that writes "this violates the Anthropic API rate limit of 100 requests per minute" is performing a citation. If that rate limit does not exist, or is a different number, the finding is false even if the framing is correct. A reader who trusts the finding is now working from bad facts.
+
+The discipline:
+
+- **Every citation of an external fact requires a resolvable source.** If the reviewer claims "feature X was deprecated in CLI 3.2", the reviewer must cite a URL. The URL is fetched at verification time. The fetched content must contain the claim.
+- **Verification uses a fresh fetch, not a cache.** Docs change. A reviewer citing a 6-month-old cached copy is citing history.
+- **A failed verification drops the citation, not the finding.** The underlying concern may still be valid without the specific external reference. The finding ships with the claim softened ("verify with current docs") or the citation removed — never with a citation that did not pass.
+- **The cost is deliberate.** Fetching docs on every review adds latency. It also prevents the single most trust-destroying category of review-tool output.
+
+A skeleton:
+
+```typescript
+async function verifyClaim(claim: Claim): Promise<VerifyResult> {
+  if (!claim.source_url) {
+    return { status: "dropped", reason: "no source URL provided" };
+  }
+
+  const res = await fetch(claim.source_url, {
+    signal: AbortSignal.timeout(10_000),
+    headers: { "User-Agent": "rulepack-verifier/1.0" },
+  });
+  if (!res.ok) {
+    return { status: "dropped", reason: `fetch failed: ${res.status}` };
+  }
+
+  const body = await res.text();
+  if (!body.includes(claim.quoted_excerpt)) {
+    return { status: "soften", reason: "excerpt not found" };
+  }
+  return { status: "verified" };
+}
+```
+
+For products that summarise PRs against external guidelines, the same discipline applies to every "the docs say" or "the standard requires" sentence. If the reviewer cannot fetch-and-verify, the reviewer should not cite.
+
+## Pattern 4: Snapshot tests against frozen seeds
+
+Every review-style product has a set of example inputs it has ideas about. Those examples are where you catch drift.
+
+The minimum setup:
+
+- A directory of **frozen fixture inputs** — representative setups with content fixed in version control.
+- A file of **expected findings** per fixture — what the reviewer should produce, as a structured list of `(severity, finding_id, evidence.file, evidence.line_start)` tuples. Not the exact English — that drifts even on correct runs — but the stable identifiers.
+- A **CI job** that runs the reviewer against every fixture on every engine change and diffs produced findings against expected.
+
+A change that flips a fixture's findings unintentionally fails CI. A change that flips them intentionally requires a fixture-expectation update in the same PR, with a rationale in the commit message.
+
+Wrinkles specific to LLM output:
+
+- **Pin the model version.** The same prompt against two different model versions gives slightly different findings. CI must pin; upgrades are a deliberate re-baseline event.
+- **Run each fixture multiple times.** A test that passes at low temperature can still ship output that differs at real-user temperature. Running twice or three times catches non-determinism.
+- **Compare on structured fields, not prose.** Diff `{severity, finding_id, file, line_start}`, not the rendered paragraph. Prose will drift; structure should not.
+- **Accept some noise, fail on signal.** A fixture producing 12 findings one run and 11 the next is borderline normal. A fixture losing a Critical finding is a regression that blocks the merge.
+
+Without snapshot tests, engine changes regress without anyone noticing. With them, regressions fail loudly in the PR that introduced them. Rulepack's fixtures live alongside the rubric; they are the source of truth for "what should happen when the engine sees this setup."
+
+## Pattern 5: The "it sounded right" red flag
+
+The hardest failure mode is the one where the output sounds correct and nobody checks. A reviewer that writes fluent English will be read as authoritative by default. The reader's attention is on whether the advice is actionable, not whether the facts cited are real.
+
+Culture-level patterns that reduce the surface area:
+
+- **Make verification trivial.** If a reader has to manually grep for a cited line to confirm it exists, verification will not happen. A clickable `file:line` link takes a second; a copy-and-paste into the editor takes five. The friction delta matters.
+- **Surface the provenance of every claim.** For each finding, ship the rubric item ID it was produced by. The reader can click the ID and see what it is supposed to be detecting. If the detection does not match the finding, that is signal the finding is off.
+- **Include "this is the evidence we found" alongside "this is what we concluded".** A report that says "we checked lines 45-72 of `foo.ts` and found X" teaches the reader how to audit.
+- **Treat "it sounded right" as a red flag internally.** If a team member says "the output looked good" about a review, push for a specific finding they verified. If nobody can name one, nobody verified any.
+
+This last one is soft, but it is load-bearing. All the technical patterns fall apart if the team does not itself audit the output. The people building the reviewer are the first users of the reviewer, and they should be pickier than their users.
+
+## Where hallucination still gets through
+
+Being honest about where these patterns leak:
+
+- **Near-misses on evidence.** A validator that string-matches the snippet will accept "return null;" in a file that contains that substring on a different line than the one cited. The evidence is real; the line number is wrong.
+- **Plausible-but-wrong rubric attribution.** The finding is real and the evidence correct, but the finding is tagged as matching the wrong rubric item. Fixtures catch some of these; others slip.
+- **Verification drift.** A URL that returned one content when the reviewer verified and different content when the user clicks. Rare, but it happens on docs sites that re-org.
+
+For Rulepack specifically, we talk about this in the companion [engine-limits post](/blog/when-the-review-engine-is-wrong). The pairing is deliberate: the patterns in this post are what the engine does to stay honest; the limits post is where the patterns are not yet enough.
+
+## The two-line summary
+
+If you are building a review-style product and take only two things from this post:
+
+1. **Make evidence a required, validated field.** Deterministic validator, not another LLM.
+2. **Treat "the output sounded right" as a signal to check harder, not to ship.**
+
+Everything else — double-gate content pipelines, citation verification, snapshot fixtures — is amortisation of those two disciplines across the places they tend to slip. Get the two right and the rest is infrastructure. Get them wrong and the infrastructure does not save you.
+
+If you want to see the patterns applied to an actual engine, [run a review](/review) on your own setup. The clickable evidence, the rubric-ID provenance, and the explicit "here is what we checked" framing are all direct consequences of the patterns above.
