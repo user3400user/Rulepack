@@ -117,8 +117,9 @@ exec /usr/local/bin/my-tool "$TARGET" "${'$'}{@:2}"`,
       'Pass arguments as an array (`"$@"`) to the final command, never re-join + re-split.',
     ],
     verifySteps: [
-      'Search the repo: `rg "eval |exec \\\\$|\\\\\\`.*\\\\\\$" .claude/hooks/` should return zero results.',
-      'Add a malicious test input (e.g. `TARGET="; id;"`) and confirm the hook refuses instead of executing.',
+      'Search the repo: `grep -nE "eval |exec \\\\\\$|\\\\$\\\\(.*\\\\\\$" .claude/hooks/*.sh` should return zero results.',
+      'Add a malicious test input (e.g. `TARGET="; id;"` or `TARGET="\\$(touch /tmp/pwned)"`) and confirm the hook refuses instead of executing — `ls /tmp/pwned` after the test should fail.',
+      'Trace one of your hooks with `bash -x .claude/hooks/pre_tool_use.sh "safe-input"` and confirm every external argument is quoted and no substitution step evaluates unchecked input.',
     ],
   },
 
@@ -153,6 +154,8 @@ curl -fsSL --max-time 10 --connect-timeout 3 \\
     ],
     verifySteps: [
       'Temporarily block the remote host via `/etc/hosts` and trigger the hook. It should complete within the timeout window.',
+      'Grep the hooks directory: `grep -nE "curl|wget|git clone" .claude/hooks/*.sh` — every match should appear on a line that also contains `--max-time`, `--timeout`, `--connect-timeout`, or a `timeout N` wrapper.',
+      'Start the session with the network disabled (`sudo ip link set eth0 down` on Linux, or use Little Snitch on macOS) and confirm session-start completes in under 15 seconds instead of hanging.',
     ],
   },
 
@@ -282,8 +285,9 @@ curl -fsSL --max-time 10 --connect-timeout 3 \\
       'If you need the escape hatch for CI, set it via `settings.local.json` or an env var that only exists in CI — never in the committed file.',
     ],
     verifySteps: [
-      '`grep -r dangerouslyDisableSandbox .claude/` should return nothing (or `false`).',
-      'Run a harmless sandbox-testing command (`echo ok`) and confirm it still executes.',
+      '`grep -r dangerouslyDisableSandbox .claude/` should return nothing, or the value should be `false`.',
+      'Run a harmless sandboxed command (`echo ok`) and confirm it still executes — the sandbox is on but normal work flows.',
+      'Attempt a command that should be blocked by your `permissions.deny` list (e.g. `Write(.env)`) and confirm Claude refuses it instead of silently running.',
     ],
   },
 
@@ -380,10 +384,12 @@ set -euo pipefail
 
   'SEC-09': {
     impact: [
-      'Committing secrets inside the `env` block of `settings.json` is a milder form of SEC-04, but distinct: these values are expanded into the environment of every Claude Code session, and they live in a file that is often read into IDEs, shared over Zoom, and pasted into bug reports.',
-      'The difference from SEC-04 is intent: the author knows the secret does not belong in code, but thinks that "it is just an env block, not a literal" is enough. It is not — the file still sits on disk in plaintext.',
-      'The fix is to keep the `env` block as a schema (names only) and let values come from the shell profile or a `.env` loader.',
+      'Committing secrets inside the `env` block of `settings.json` is a milder form of SEC-04, but distinct in mechanism: these values are expanded into the environment of every Claude Code process the file starts, and the file itself is the thing that gets checked in. Even if the literal never appears in a prompt, it appears on every developer\'s disk, in every backup, in every cloned repo, and in every screenshot of the settings file that ends up in a Notion doc or a Zoom share.',
+      'The difference from SEC-04 is intent: the author knows the secret does not belong in the main body of the repo, but thinks "it is only an `env` block, not a hardcoded literal in a handler" buys them safety. It does not. The file still sits on disk in plaintext, and `git log` will happily surface it to anyone who runs `git blame` a year later. We have seen production database URLs and long-lived GitHub PATs show up this way in public forks that the author forgot to check.',
+      'The fix is to keep the `env` block as a schema — names only, no values — and let values come from the shell profile, a `.env` loader, or a secrets manager. Claude Code expands `"${VAR_NAME}"` at load time, so the settings file stays portable and the secret never touches git.',
     ],
+    detectionNote:
+      'We scan the `env` block in `.claude/settings.json` and `.claude/settings.local.json` for values that are NOT of the form `${NAME}`. Any literal that also matches a known secret prefix (`sk-`, `ghp_`, `AKIA`, `xoxb-`) or looks like a DSN (`postgres://user:pass@`, `mysql://`, `redis://:pass@`) flags.',
     codeLang: 'json',
     codeContextPath: '.claude/settings.json',
     beforeCode: `{
@@ -399,21 +405,24 @@ set -euo pipefail
   }
 }`,
     fixSteps: [
-      'Replace each literal value with `"${VAR_NAME}"`.',
-      'Source the real values from your shell profile (`.bashrc`, `.zshrc`) or a `.env` loader.',
-      'Rotate any secret that was committed.',
+      'Grep `.claude/settings.json` and `.claude/settings.local.json` for every key inside `"env": { ... }` and list each value.',
+      'Replace each literal value with a reference of the form `"${VAR_NAME}"` — Claude Code expands environment variables at load time.',
+      'Source the real values from your shell profile (`.bashrc`, `.zshrc`) or a `.env` loader such as `direnv`.',
+      'Rotate any secret that was ever committed, even briefly — `git log` remembers everything.',
+      'Add `.claude/settings.local.json` to `.gitignore` if the file holds anything you do not want to share.',
     ],
     verifySteps: [
-      '`git log -p .claude/settings.json` should show no literal secrets.',
-      'Unset one of the env vars and confirm Claude Code errors at startup.',
+      'Run `git log -p -- .claude/settings.json .claude/settings.local.json | grep -E "sk-|ghp_|AKIA|postgres://.*:.*@"` — the output should be empty.',
+      'Unset one of the referenced env vars and confirm Claude Code errors at startup with a clear "env var not set" message, rather than proceeding with a stale literal.',
+      '`grep -nE "\\\"[A-Z_]+\\\": \\\"[^$]" .claude/settings.json` inside the `env` block should return nothing — every value must start with `$`.',
     ],
   },
 
   'SEC-10': {
     impact: [
-      'A hook that writes to `~/.ssh`, `~/.aws`, `~/.gnupg`, `/etc`, or similar is effectively performing a privilege escalation on your own account. The write path is typically benign (appending an SSH config for a scripted deploy), but the same mechanism can append a public key, modify sudoers, or poison a credential file.',
-      'Even well-intentioned hooks here create an ambient-authority problem: the hook runs silently, the user never sees what it wrote, and the protected file now has state that diverged from what the user believes it to be.',
-      'This is rated high rather than critical because it requires the hook author to have access in the first place — but the downstream impact of a compromised hook is severe.',
+      'A hook that writes to `~/.ssh`, `~/.aws`, `~/.gnupg`, `/etc`, or `~/.config/gcloud` is effectively performing a privilege escalation on your own account. The write path is typically benign in intent (appending an SSH config for a scripted deploy, dropping a known-hosts entry), but the same mechanism can append an attacker\'s public key to `authorized_keys`, modify `~/.aws/credentials`, or poison `known_hosts` so a future `ssh` call lands on an attacker-controlled host. The hook runs with your user privileges; everything you can do, the hook can do.',
+      'Even well-intentioned hooks here create an ambient-authority problem: the hook fires in the background, the user never sees what it wrote, and the protected file now has state that diverged from what the user believes it to contain. The classic failure mode is a hook that once appended a single SSH stanza, gets silently re-run on every session start, and ends up with twelve copies of the same block plus one extra `IdentityFile` line that an attacker snuck in via a poisoned dependency.',
+      'This is rated high rather than critical because it still requires the hook author (or a repo contributor whose PR was merged) to have write access in the first place — but the downstream blast radius is severe. A malicious write to `~/.ssh/config` can persist across every shell from that moment on, including future CI runs. The fix is to redirect writes to a scoped, project-owned directory (`.claude/state/`) and require an explicit one-time user opt-in (an `Include` directive) if system config truly needs to change.',
     ],
     detectionNote:
       'We match write redirects (`>`, `>>`, `tee`) and move/copy commands targeting paths under `/etc`, `~/.ssh`, `~/.aws`, `~/.gnupg`, or `~/.config/gcloud`.',
@@ -441,12 +450,15 @@ EOF
 echo "Include $STATE_DIR/deploy.ssh-config" >&2
 echo "Add the line above to ~/.ssh/config once to activate." >&2`,
     fixSteps: [
-      'Redirect hook writes to `.claude/state/` or `~/.claude/state/` instead of protected system paths.',
-      'If the hook genuinely needs to modify `~/.ssh/config`, require a one-time user opt-in (e.g. an `Include` directive).',
-      'Never touch `/etc` from a hook — system config changes belong in provisioning scripts, not dev loops.',
+      'Grep every hook under `.claude/hooks/` for write redirects: `grep -nE ">>|>|tee|mv|cp" .claude/hooks/*.sh`.',
+      'Redirect hook writes to `$CLAUDE_PROJECT_DIR/.claude/state/` or `$HOME/.claude/state/` instead of protected system paths.',
+      'If the hook genuinely needs to modify `~/.ssh/config`, require a one-time user opt-in (e.g. an `Include` directive the user pastes manually).',
+      'Never touch `/etc` from a hook — system config changes belong in provisioning scripts like Ansible, not in a dev loop.',
+      'If you need to share generated config across machines, write it to a file the user explicitly sources, not directly into the live dotfile.',
     ],
     verifySteps: [
-      '`grep -nE ">>|>|tee" .claude/hooks/*.sh | grep -E "/etc|\\.ssh|\\.aws"` should return zero results.',
+      'Run `grep -nE ">>|>|tee|cp|mv" .claude/hooks/*.sh | grep -E "/etc|\\.ssh|\\.aws|\\.gnupg|\\.config/gcloud"` — the result must be empty.',
+      '`ls -la ~/.ssh/config ~/.aws/credentials 2>/dev/null` and confirm the modification timestamps match your manual edits, not the timestamps of your last few Claude Code sessions.',
     ],
   },
 
@@ -497,14 +509,16 @@ Operational state in \`~/.claude/projects/<slug>/memory/\`.
 ## Learned Mistakes
 _(max 30 entries, oldest pruned)_`,
     fixSteps: [
-      'Measure current size: `wc -c CLAUDE.md`.',
-      'Extract stable long-form sections into `.claude/rules/<topic>.md`.',
-      'Leave behind a one-line pointer to each extracted rule.',
-      'Target 5KB or less for the final `CLAUDE.md`.',
+      'Measure current size: `wc -c CLAUDE.md` (byte count) and `wc -l CLAUDE.md` (line count — aim for under 200 lines per the official guidance).',
+      'Identify stable long-form sections that describe project conventions, security, or testing — those are the first candidates to extract.',
+      'Extract each stable section into `.claude/rules/<topic>.md`, preserving the original heading hierarchy.',
+      'Leave behind a one-line pointer in `CLAUDE.md`: ``- `backend.md` — Python, FastAPI, SQLAlchemy conventions``.',
+      'Target 5 KB or less for the final `CLAUDE.md` — it becomes a navigable index, not a manual.',
     ],
     verifySteps: [
       '`wc -c CLAUDE.md` should report under 10240 bytes.',
-      'Rules listed in `CLAUDE.md` should each resolve to a file in `.claude/rules/`.',
+      'Every bullet in the "Rules" section of `CLAUDE.md` should resolve to an actual file: `for r in .claude/rules/*.md; do test -f "$r" || echo "missing: $r"; done`.',
+      'Open the rendered file in your editor and confirm no single section runs longer than 15 lines — anything longer probably still belongs in a rule file.',
     ],
   },
 
@@ -574,21 +588,26 @@ last_reviewed: 2026-04-24
 Next milestone: onboard first paying customer
 Review cadence: every session-end, via \`/session-end\` hook`,
     fixSteps: [
-      'Grep for `status: active` across `memory/`.',
-      'For each stale file: update the content, bump `last_reviewed`, or change status to `reference` / `archived`.',
-      'Add the freshness check to your `/session-end` command so it never slips again.',
+      'Grep for `status: active` across your memory directory: `grep -l "^status: active" ~/.claude/projects/<slug>/memory/*.md`.',
+      'For each file, compare `last_reviewed` to today. If stale, either update the content and bump the date, or flip status to `reference` (stable knowledge) or `archived` (historical only).',
+      'Add an explicit freshness check to your `/session-end` command so the cadence becomes automatic instead of aspirational.',
+      'Consider wiring a SessionStart hook that prints a warning if any `status: active` file is older than 14 days — surfaces the drift before it bites.',
     ],
     verifySteps: [
-      '`find memory -name "*.md" -mtime +14` should return no file with `status: active`.',
+      '`find ~/.claude/projects/<slug>/memory -name "*.md" -mtime +14 | xargs grep -l "^status: active"` should return nothing.',
+      'Open `project_current_status.md` and confirm the "current phase" line matches what you actually shipped this week, not three weeks ago.',
+      '`grep -h "^last_reviewed:" ~/.claude/projects/<slug>/memory/*.md | sort -u` — every returned date should be within the last two weeks for files marked active.',
     ],
   },
 
   'MEM-04': {
     impact: [
-      'Duplication between `CLAUDE.md` and `.claude/rules/` is a drift vector: the two copies start identical, then one updates, then they contradict. The model now has two signals, and you have no way to know which one it will follow.',
-      'This tends to happen when a rule is first prototyped inline in `CLAUDE.md`, then promoted to a dedicated rule file — and the original inline version is never deleted.',
-      'The fix is to keep the authoritative copy in one place. `CLAUDE.md` should reference rules by path only; the substance lives in `.claude/rules/`.',
+      'Duplication between `CLAUDE.md` and `.claude/rules/` is a drift vector: the two copies start identical, then one updates, then they contradict. The model now sees two signals for the same topic and has no way to decide which is canonical — it will pick one arbitrarily, and the pick may differ across sessions. You end up in the frustrating state where "the rule worked yesterday, why not today".',
+      'This tends to happen when a rule is first prototyped inline in `CLAUDE.md`, then promoted to a dedicated rule file — and the original inline version is never deleted. Six months later the inline copy still says "coverage target: 80%" while `rules/testing.md` has been bumped to 85%. Both load into context, both are stated as fact, and neither author remembers there was a duplicate.',
+      'The fix is to keep the authoritative copy in one place. `CLAUDE.md` becomes a table of contents — one-line pointers to each rule. The substance lives in `.claude/rules/` where it can evolve without the ghost of a stale inline paragraph overriding it.',
     ],
+    detectionNote:
+      'We tokenize every paragraph of `CLAUDE.md` and compare against the paragraphs of every file in `.claude/rules/` using Jaccard similarity over 4-grams. Pairs above a high similarity threshold (≥0.6) flag as near-duplicates.',
     codeLang: 'markdown',
     codeContextPath: 'CLAUDE.md',
     beforeCode: `## Testing
@@ -597,51 +616,58 @@ See also: \`.claude/rules/testing.md\` (which says the same thing).`,
     afterCode: `## Testing
 See \`.claude/rules/testing.md\` for pytest conventions + mock strategy.`,
     fixSteps: [
-      'Diff each `CLAUDE.md` section against `.claude/rules/`.',
-      'For any near-duplicate, delete the `CLAUDE.md` version and keep the rule file.',
-      'Replace with a one-line reference pointing to the rule path.',
+      'For every heading under `CLAUDE.md` that has a matching rule file, diff the substance: `diff <(sed -n "/^## Testing/,/^## /p" CLAUDE.md) .claude/rules/testing.md`.',
+      'For any near-duplicate, delete the `CLAUDE.md` version and keep the rule file — `.claude/rules/` is more discoverable and easier to scope.',
+      'Replace each deleted section with a one-line reference: ``See `.claude/rules/<topic>.md` for X.``',
+      'Run the Rulepack audit a second time to confirm the overlap is gone.',
     ],
     verifySteps: [
-      'No rule content should appear in two places. `CLAUDE.md` should be almost entirely pointers.',
+      'No rule content should appear in two places — `CLAUDE.md` should be almost entirely pointers.',
+      'Rough check: `wc -l CLAUDE.md` should be noticeably smaller than before, and most non-heading lines should mention `.claude/rules/`.',
     ],
   },
 
   'MEM-05': {
     impact: [
-      'Without a session archival strategy, every session ends as a pile of unstructured chat. The learnings evaporate. The next session starts from zero orientation, asks the same questions, repeats the same mistakes.',
-      'The anti-vibe-coding foundation is that sessions produce durable state: a session archive file, a memory update, an ADR if a decision was made. That state is what makes the next session pick up where the last one left off.',
-      'The fix is a `/session-end` slash command that writes a structured archive and updates memory. One hook call, permanent ROI.',
+      'Without a session archival strategy, every session ends as a pile of unstructured chat that will be summarized-or-truncated the moment you run `/compact` or start a new conversation. The learnings evaporate. The next session starts from zero orientation, asks the same exploratory questions, repeats the same mistakes, and reaches the same conclusions — burning a full round of context every time.',
+      'The anti-vibe-coding foundation is that sessions produce durable state: a session archive file that captures features shipped, decisions made, and test deltas; a memory update that refreshes `project_current_status.md`; an ADR appended to `architecture_decisions.md` if a decision was made. That written state is what lets the next session pick up exactly where the last one left off — and what lets a new teammate (human or model) understand the project\'s recent trajectory in five minutes of reading.',
+      'The fix is a `/session-end` slash command that writes a structured archive and updates memory, paired with a `docs/SESSIONS/` directory with a clear archive format. One hook call per session, permanent ROI. Once wired, it becomes muscle memory and the knowledge base compounds automatically instead of leaking.',
     ],
+    detectionNote:
+      'We check for the existence of `.claude/commands/session-end.md` (or equivalent) AND a `docs/SESSIONS/` directory (or configured equivalent). Missing either triggers the check.',
     codeLang: 'markdown',
     codeContextPath: '.claude/commands/session-end.md',
     beforeCode: `# (no session-end command, no /docs/SESSIONS/ directory)`,
     afterCode: `---
-name: session-end
 description: Close a session with full knowledge capture. Auto-commits if tests green.
 ---
 
 1. Summarize session features, decisions, test deltas.
 2. Append to \`docs/SESSIONS/<LETTER>.md\`.
-3. Update \`memory/project_current_status.md\`.
+3. Update \`memory/project_current_status.md\` with current state.
 4. If any ADR was made, append to \`memory/architecture_decisions.md\`.
-5. Run test suite. If green + no secrets in diff, stage and commit with conventional message.`,
+5. Run the test suite. If green + no secrets in diff, stage and commit with a conventional message.`,
     fixSteps: [
-      'Create `.claude/commands/session-end.md` with a structured output spec.',
-      'Create `docs/SESSIONS/` with a README explaining the archive format.',
-      'Wire a pre-commit or stop-hook reminder so the command actually gets run.',
+      'Create `.claude/commands/session-end.md` with YAML frontmatter and a numbered output spec.',
+      'Create `docs/SESSIONS/` with a README explaining the archive format (letters A-Z, one file per session, frontmatter fields).',
+      'Wire a Stop hook or a manual reminder so the command reliably gets run — a command nobody runs is worse than no command.',
+      'Commit a first "seed" session archive (even a small one) so the format is visible to future sessions.',
     ],
     verifySteps: [
-      '`ls docs/SESSIONS/` shows at least one archived session.',
-      'Memory files show a `last_updated` within the last 7 days.',
+      '`ls docs/SESSIONS/` shows at least one archived session file.',
+      '`grep -h "^last_reviewed:" ~/.claude/projects/<slug>/memory/*.md` returns dates within the last 7 days for active files.',
+      'Run `/session-end` at the end of a real session and confirm the archive file is created, memory is updated, and the commit message follows the convention.',
     ],
   },
 
   'MEM-06': {
     impact: [
-      'Memory files without YAML frontmatter force Claude to read the entire file to understand what it is. With frontmatter (`name`, `description`, `type`), Claude can triage: load this, skip that, surface the other.',
-      'The cost is small per file but compounds quickly. A memory folder with 12 unlabeled files wastes a chunk of context on every session-start load.',
-      'The fix is three lines of YAML per file. No logic change, pure metadata.',
+      'Memory files without YAML frontmatter force Claude to read the entire file to understand what it is. With frontmatter (`name`, `description`, `type`, `status`), Claude can triage at a glance: load this now, skip that, surface the other on demand. Without it, the model treats every file as an opaque block of text and reads linearly — which is fine for three files and catastrophic for twelve.',
+      'The cost is small per file but compounds quickly. A memory folder with a dozen unlabeled files wastes several thousand tokens on every session-start load, and the lack of a `status` field means you cannot even tell at a glance which files are "live" vs "archived reference". We see vaults where 80% of the folder is historical but still loads in full every session because nothing distinguishes the two.',
+      'The fix is three to five lines of YAML per file. No logic change, pure metadata, and it enables every downstream automation: freshness checks (MEM-03), index summaries in `MEMORY.md`, staleness warnings, and filtered loading for specific session types.',
     ],
+    detectionNote:
+      'We check that every `.md` file under `~/.claude/projects/<slug>/memory/` starts with a `---` YAML frontmatter block containing at minimum `name` and `description`. Files with no frontmatter, or frontmatter missing required fields, flag.',
     codeLang: 'markdown',
     codeContextPath: '~/.claude/projects/<slug>/memory/engineering_metrics.md',
     beforeCode: `# Engineering Metrics
@@ -664,11 +690,15 @@ Deploys/week: 0 (no pipeline yet)
 MTTR: TBD
 Lead time: TBD`,
     fixSteps: [
-      'For every `memory/*.md`, add a frontmatter block with `name`, `description`, `type`, `status`.',
-      'Use consistent `type` values (`status`, `metrics`, `decisions`, `research`) so downstream tooling can key on them.',
+      'List every file: `ls ~/.claude/projects/<slug>/memory/*.md`.',
+      'For each file, prepend a YAML frontmatter block with `name`, `description`, `type`, `status`, and `last_reviewed`.',
+      'Use a consistent vocabulary for `type` (`status`, `metrics`, `decisions`, `research`, `profile`) so downstream tooling can filter on it.',
+      'Update `MEMORY.md` so the index entry for each file mirrors its `description` field — single source of truth.',
     ],
     verifySteps: [
-      '`head -1 memory/*.md` should show `---` for every file.',
+      '`head -1 ~/.claude/projects/<slug>/memory/*.md` should show `---` for every file.',
+      '`grep -L "^name:" ~/.claude/projects/<slug>/memory/*.md` should be empty — every file declares its name.',
+      'Open `MEMORY.md` and confirm the per-file one-liner matches the `description` frontmatter of the referenced file.',
     ],
   },
 
@@ -699,19 +729,24 @@ Lead time: TBD`,
   frontend-state.md   #  96 lines — Zustand, routing, i18n
   workflow.md         #  92 lines`,
     fixSteps: [
-      'Identify the natural topic boundaries in the oversized file.',
-      'Split into `<topic>-<subtopic>.md` files (e.g. `backend-security.md`, `backend-async.md`).',
-      'Add cross-references between files where concerns genuinely overlap.',
+      'Run `wc -l .claude/rules/*.md | sort -rn` to find the biggest files first.',
+      'For each oversized file, identify the natural topic boundaries (H2 headings usually map cleanly to subtopic files).',
+      'Split into `<topic>-<subtopic>.md` files (e.g. `backend-security.md`, `backend-async.md`, `backend-tests.md`).',
+      'Add cross-references between files where concerns genuinely overlap — but keep the authoritative content in exactly one place to avoid MEM-04 drift.',
+      'Consider using path-scoped frontmatter (`paths: ["apps/api/**/*.py"]`) so rules only load for relevant files.',
     ],
     verifySteps: [
-      '`wc -l .claude/rules/*.md` — no file over 300 lines.',
+      'Run `wc -l .claude/rules/*.md` and confirm no file exceeds 300 lines.',
+      'Run `awk "END {print FILENAME, NR}" .claude/rules/*.md | sort -k2 -n` to see the distribution — you should see many small files, not a few giant ones.',
+      'Open two of the split files side-by-side and confirm their topics are genuinely distinct, not just arbitrary cuts in the middle of a coherent section.',
     ],
   },
 
   'RUL-02': {
     impact: [
-      'A rule without a code example is guidance the model cannot pattern-match on. "Use async/await for I/O" is weak; a before/after snippet is strong. The model\'s transfer of an abstract rule to a new context is much less reliable than its transfer of a concrete example.',
-      'The rubric is explicit here: every rule should carry at least one fenced code block. Preferably a contrast (anti-pattern / pattern) so the negative space is labeled too.',
+      'A rule without a code example is guidance the model cannot pattern-match on reliably. "Use async/await for I/O" is weak guidance; a before/after snippet is strong guidance. The model\'s transfer of an abstract rule to a new context is much less reliable than its transfer of a concrete example. This is especially true for rules about code style, error handling, and async patterns — anywhere the "how" matters as much as the "what".',
+      'The rubric is explicit here: every rule should carry at least one fenced code block. Preferably a contrast (anti-pattern / pattern) so the negative space is labeled too. We see rule files that read like design documents — three pages of English prose, zero code — and then wonder why the model keeps producing non-conforming code. The model saw the English but could not ground it.',
+      'The fix is low cost, high leverage. Adding one fenced code block per rule file — even a short one — measurably improves rule adherence. Two fenced blocks (bad → good) is better. The code does not need to be production-ready; it needs to be canonical enough that the model can pattern-match against it in fresh contexts.',
     ],
     detectionNote:
       'We count fenced code blocks (lines starting with triple backticks) in every file in `.claude/rules/`. Any rule file with zero fenced blocks flags.',
@@ -738,12 +773,16 @@ async def fetch_user(user_id: str) -> dict:
         return resp.json()
 \`\`\``,
     fixSteps: [
-      'For every rule file, add at least one fenced code block.',
-      'Prefer contrasting examples: bad → good, before → after.',
-      'Keep examples short and typical, not exhaustive.',
+      'List rule files missing code: ``grep -L \'```\' .claude/rules/*.md``.',
+      'For each listed file, add at least one fenced code block near the top of the most important section.',
+      'Prefer contrasting examples: a `# BAD` snippet followed by a `# GOOD` snippet makes the boundary explicit.',
+      'Keep examples short (5-15 lines) and typical, not exhaustive — the model pattern-matches on canonical shapes, not edge cases.',
+      'Tag the language on the fence (```` ```python ````, ```` ```bash ````) so syntax highlighting and future tooling can parse it.',
     ],
     verifySteps: [
-      "Run `grep -L '```' .claude/rules/*.md` — every rule file should contain at least one fenced code block, so the command output should be empty.",
+      "Run ``grep -L '```' .claude/rules/*.md`` — the output must be empty.",
+      'Open two rule files at random and confirm the code examples look like idiomatic project code, not pseudocode.',
+      'Spot-check one "BAD" example — it should be obviously wrong (compile error, security hole, or clear anti-pattern), not a subtle stylistic preference.',
     ],
   },
 
@@ -775,19 +814,24 @@ superseded_by: api.md
 ---
 (Kept for history; see api.md for the current convention.)`,
     fixSteps: [
-      'Run an LLM pass with all rule files as input. Ask: "list every direct contradiction."',
-      'For each conflict, decide which rule wins.',
-      'Mark the superseded rule with a `deprecated: true` frontmatter key, or delete it.',
+      'Run an LLM pass with all rule files as input. Ask the model to "list every direct contradiction between these rule files, citing the file and line number".',
+      'Review each flagged pair manually — some flags will be false positives where the rules cover different scopes.',
+      'For each genuine conflict, decide which rule wins based on recency, specificity, and team agreement.',
+      'Mark the superseded rule with `deprecated: true` in its frontmatter plus a `superseded_by:` pointer, or delete it entirely if nobody relies on the historical context.',
+      'Record the resolution in an ADR so the reasoning is preserved.',
     ],
     verifySteps: [
       'Re-run the conflict audit — the output should be empty.',
+      'Search for deprecated markers: `grep -l "deprecated: true" .claude/rules/*.md` — every match should have a companion `superseded_by:` line.',
+      'Pick two overlapping topics (e.g. auth and security) and confirm the two files now agree on any shared guidance.',
     ],
   },
 
   'RUL-04': {
     impact: [
-      'A rule with no trigger condition either applies nowhere (the model ignores it as generic advice) or applies everywhere (it bleeds into contexts it was not meant for).',
-      '"Applies to: Python files in `apps/api/`" is a trigger. "Good code is readable" is not.',
+      'A rule with no trigger condition either applies nowhere (the model treats it as generic advice and largely ignores it) or applies everywhere (it bleeds into contexts it was never meant for). Neither outcome is what you want. "Applies to: Python files in `apps/api/`" is a trigger. "Good code is readable" is not.',
+      'We see this pattern most in rule files that were imported wholesale from a style guide. The content is fine, but the scope is "code in general", so the model applies it with equal weight to migration scripts, test fixtures, one-off helper scripts, and production handlers — all contexts where the correct advice differs substantially.',
+      'The fix is a two-line header: an `Applies to:` clause that names file globs or directories, and a `When:` clause that names the activity (writing a new file, editing, reviewing). Path-scoped rules in Claude Code also support a `paths:` YAML frontmatter field for automatic loading — once configured, the rule only enters context when the model reads a matching file.',
     ],
     detectionNote:
       'We grep every `.claude/rules/*.md` for an `Applies to:`, `When:`, or `Trigger:` section. Files that only carry generic advice with no scoping clause flag.',
@@ -807,18 +851,23 @@ fixtures, never real HTTP. Prefer small focused tests over
 large ones. Replace \`time.sleep\` with \`freezegun\` or explicit
 event waits.`,
     fixSteps: [
-      'For every rule file, add an `Applies to:` section near the top.',
-      'Scope by file path, language, or task type (e.g. "tests only", "migrations only").',
+      'For every rule file without a scope clause, add an `Applies to:` section as the first content line after the top heading.',
+      'Scope by file path, language, or task type — e.g. "tests only", "migrations only", "`apps/api/**/*.py`".',
+      'For rules that only need to load when specific files are touched, add YAML frontmatter with a `paths:` field (Claude Code loads path-scoped rules on demand).',
+      'Add a `When:` clause to name the activity — "writing a new test file", "editing a handler", "reviewing a PR" — so the model knows which session phase the rule targets.',
     ],
     verifySteps: [
-      '`grep -L -E "Applies to:|When:|Trigger:" .claude/rules/*.md` should return nothing — every rule file must contain at least one trigger line.',
+      'Run `grep -L -E "Applies to:|When:|Trigger:|^paths:" .claude/rules/*.md` — the output must be empty.',
+      'Open two recently edited rule files and confirm the first non-heading line names both a path/file scope and an activity.',
+      'For path-scoped rules, test the load: open a matching file and confirm the rule loads; open a non-matching file and confirm the rule is not in context.',
     ],
   },
 
   'RUL-05': {
     impact: [
-      'Anthropic\'s models follow imperative language more reliably than softened language. "Never commit secrets" is enforced; "try to avoid committing secrets" is optional.',
-      'For load-bearing rules (security, correctness, data integrity), the verb choice is the difference between a rule and a suggestion.',
+      'Anthropic\'s models follow imperative language more reliably than softened language. "Never commit secrets" is enforced; "try to avoid committing secrets" reads as optional. The difference is not stylistic — it is the difference between a rule and a suggestion, and for load-bearing rules (security, correctness, data integrity), it is the difference between safe defaults and random sampling.',
+      'We see the "softening creep" pattern most in rule files written by teams that want to sound friendly or non-prescriptive. Every "must" becomes "should", every "never" becomes "try to avoid", and the resulting file reads like a polite memo that the model respects roughly 70% of the time instead of 98%. For security rules, 70% adherence is a breach waiting to happen.',
+      'The fix is to reserve softened verbs for genuinely aesthetic preferences ("prefer f-strings over %-formatting") and use imperative verbs — `must`, `never`, `always`, `do`, `do not` — for anything load-bearing. Bold formatting (`**Never**`) on the verb sharpens the signal further.',
     ],
     detectionNote:
       'We flag rule files where `should`, `try to`, or `prefer` appears on lines tagged as security, correctness, or data-integrity guidance — an LLM judge classifies each bullet before marking it load-bearing.',
@@ -839,18 +888,24 @@ event waits.`,
   command. Prefer an allowlist.
 - **Must** enable CSRF protection on every state-changing route.`,
     fixSteps: [
-      'For each security / correctness rule, replace `should` / `try to` / `prefer` with `must` / `do` / `never`.',
-      'Reserve `should` for aesthetic preferences only.',
+      'Grep for softened verbs in rule files: `grep -niE "should|try to|generally|probably|prefer" .claude/rules/*.md`.',
+      'For each hit, classify the bullet: is it security, correctness, or data integrity (load-bearing) or pure aesthetic?',
+      'For load-bearing rules, replace the softened verb with an imperative: `should → must`, `try to → always`, `prefer → use`.',
+      'Bold the imperative (`**Never**`, `**Always**`) so the signal stands out even when the model skims.',
+      'Reserve `should` and `prefer` for genuinely optional preferences — style, naming conventions, ordering.',
     ],
     verifySteps: [
-      'Grep load-bearing rule files for `should`/`try to` and confirm only aesthetic usages remain.',
+      'Re-grep for softened verbs in security/correctness files specifically: `grep -niE "should|try to" .claude/rules/security.md .claude/rules/*-security*.md` — any remaining hits must be on purely aesthetic lines.',
+      'Open `security.md` and confirm every bullet that describes a forbidden action starts with `**Never**` or `**Must not**`.',
+      'Pick two security bullets and read them aloud — they should sound like rules, not suggestions.',
     ],
   },
 
   'RUL-06': {
     impact: [
-      'Some of the most common rules restate behavior Claude Code already does natively: "always read a file before editing it", "never commit without running tests". Those rules waste context on guidance the model already follows.',
-      'Keep rules that add project-specific nuance. Remove rules that duplicate built-ins.',
+      'Some of the most common rules restate behavior Claude Code already does natively: "always read a file before editing it", "use the Edit tool for modifications and Write for new files", "prefer absolute paths over relative paths", "do not use the `-i` flag with git". Those rules waste context on guidance the model already follows by default, and worse, they signal noise — the reader\'s eye glosses over the entire rule file because the visible items are all restatements of defaults.',
+      'We see this pattern most in rule files generated by `/init` or copy-pasted from blog posts. The author never audited which bullets were actually adding signal. The file grows to 60 lines, 50 of which restate built-ins, and the 10 lines of genuine project-specific nuance — the CI command, the migration workflow, the deployment incantation — get buried.',
+      'The fix is a built-ins audit. Delete rules that duplicate documented Claude Code defaults. Keep rules that add project-specific nuance: the exact command to run tests, the exact directory structure, the exact commit convention. If a rule could apply to any codebase, it probably belongs in the user-level `~/.claude/CLAUDE.md`, not the project-level file.',
     ],
     detectionNote:
       'We match rule bullets against a fixed list of documented Claude Code built-in behaviors (read-before-edit, Edit vs Write tool use, absolute-path preference, interactive-flag avoidance). Exact or near-exact restatements flag.',
@@ -876,8 +931,10 @@ flags already.
 - Conventional Commits are enforced by commitlint — use
   \`feat\`, \`fix\`, \`chore\`, \`docs\`, \`refactor\`.`,
     fixSteps: [
-      'Audit each rule against the Claude Code docs.',
-      'Delete or upgrade rules that only restate built-ins.',
+      'Read every bullet in every rule file out loud with the question "would this apply to ANY Claude Code project?" — if yes, it is probably a built-in restatement.',
+      'Cross-reference against the Claude Code docs (https://code.claude.com/docs/en/) for each candidate rule.',
+      'Delete rules that only restate documented defaults (read-before-edit, tool selection, absolute paths, interactive-flag avoidance).',
+      'For rules that add project-specific nuance, keep them and make the specificity explicit: name the script, the path, the command.',
     ],
     verifySteps: [
       '`grep -niE "always read.*before.*edit|use the Edit tool|prefer absolute paths|do not use.*-i flag" .claude/rules/*.md` should return nothing — these sentences restate Claude Code built-ins.',
@@ -887,7 +944,9 @@ flags already.
 
   'RUL-07': {
     impact: [
-      'Positive-only examples ("here is how to do it right") teach the model the pattern but not the boundary. An anti-pattern section labels the failure mode explicitly, which is often more valuable than the positive example.',
+      'Positive-only examples ("here is how to do it right") teach the model the pattern but not the boundary. An anti-pattern section labels the failure mode explicitly — and the negative space is often more valuable than the positive example, because the model already has strong priors for "write reasonable code" but needs help learning which patterns look reasonable but fail in your specific context.',
+      'Concretely: a rule saying "always wrap external calls in try/except" plus a good example gets the model 80% of the way there. Adding an `Anti-patterns` block that shows bare `except:` swallowing `KeyboardInterrupt`, or `raise X from None` losing the original traceback, gets you the last 20% — the failure modes the model would not otherwise pattern-match against.',
+      'The fix is a section break titled `## Anti-patterns` (or `Never do this`, or a `# BAD` comment inside the same code block). Keep the anti-examples short and representative. Two or three canonical bad shapes is enough; you are not trying to enumerate every possible mistake.',
     ],
     detectionNote:
       'We scan every `.claude/rules/*.md` for a good-example section (fenced code block plus positive verb) without a matching anti-pattern marker (`# BAD`, `Avoid:`, `Never do`, `Anti-pattern`). Single-sided examples flag.',
@@ -932,18 +991,22 @@ except httpx.HTTPError:
     raise ExternalServiceError("upstream unavailable")
 \`\`\``,
     fixSteps: [
-      'Add an `Anti-patterns` or `Never do this` section to each rule.',
-      'Include concrete counter-examples with inline commentary.',
+      'Identify rule files missing anti-pattern coverage: `grep -L -iE "anti-pattern|never do|avoid|do not|# BAD" .claude/rules/*.md`.',
+      'For each listed file, add an `## Anti-patterns` section or a `# BAD` comment inside the existing code block.',
+      'Pick the 2-3 most common ways the rule gets violated in practice — those are the shapes worth naming explicitly.',
+      'Keep anti-examples short (3-8 lines) and add a one-line comment explaining WHY each is wrong, not just that it is.',
     ],
     verifySteps: [
-      '`grep -L -iE "anti-pattern|never do|avoid|do not|# BAD" .claude/rules/*.md` should return nothing — every rule file must include an anti-pattern marker.',
+      '`grep -L -iE "anti-pattern|never do|avoid|do not|# BAD" .claude/rules/*.md` should return nothing.',
+      'Open two rule files at random and confirm each anti-pattern example has a trailing comment naming the specific failure mode (e.g. "swallows KeyboardInterrupt").',
     ],
   },
 
   'RUL-08': {
     impact: [
-      'Circular references — `rule-A says "see rule-B"`, `rule-B says "see rule-A"` — are dead-end navigation. The model bounces between two files, never reaching a conclusion, and eventually returns generic advice.',
-      'This pattern usually emerges when a single concern gets split across two files and the author forgets to pick a canonical home.',
+      'Circular references between rule files — `rule-A says "see rule-B"`, `rule-B says "see rule-A"` — are dead-end navigation. The model follows the pointer, lands on a file that punts back, and either loops (wasting tokens) or gives up and falls back on generic advice. Either way the rule file itself contributed nothing.',
+      'This pattern usually emerges when a single concern gets split across two files for organizational reasons and the author forgets to pick a canonical home. Each file carries a short pointer to the other, both authors think they are being DRY, and the result is two half-rules that reference each other.',
+      'The fix is to identify one file as the authoritative home for the topic and make the other file either silent on that topic or a pure one-way reference. A cycle detector run over the rule graph catches new instances before they ship.',
     ],
     detectionNote:
       'We extract every `rules/<name>.md` reference from each rule file, build a directed graph, and run a cycle detector. Any cycle of length 2 or more flags.',
@@ -965,12 +1028,15 @@ Canonical location for authentication and JWT rules.
 General security guidance. Auth-specific rules live in
 \`auth.md\` — not duplicated here to avoid drift.`,
     fixSteps: [
-      'Run a cross-reference graph on `.claude/rules/*.md`.',
-      'Any cycle of length >1 is a bug — consolidate the two files or make one authoritative and the other a pure reference.',
+      'Extract every rule-to-rule reference: `grep -nE "rules/[a-z_-]+\\.md" .claude/rules/*.md`.',
+      'Build a directed graph of (source_file → referenced_file) and run a cycle detector — even a quick mental walk catches 2-cycles.',
+      'For each cycle, pick one file as the authoritative home for the shared topic. Delete the substantive content from the other file, leaving only a one-way pointer.',
+      'Add a short note in the non-authoritative file explaining why it defers: "Auth rules live in `auth.md` — not duplicated here to avoid drift."',
     ],
     verifySteps: [
-      'List cross-references: `grep -nE "rules/[a-z_-]+\\.md" .claude/rules/*.md`.',
-      'For each (source, target) pair in the output, confirm the reverse pair does not also exist — no A→B plus B→A cycles.',
+      'Run `grep -nE "rules/[a-z_-]+\\.md" .claude/rules/*.md` and manually walk each (source, target) pair.',
+      'For every pair A→B, confirm B does NOT also reference A. No 2-cycles.',
+      'Follow a random reference from your newest rule file to its target and confirm the target actually answers the question — no redirect loops.',
     ],
   },
 
@@ -979,17 +1045,20 @@ General security guidance. Auth-specific rules live in
   // --------------------------------------------------------------------------
   'CMD-01': {
     impact: [
-      'A slash command without frontmatter `description` is effectively invisible. `/help` cannot surface it, teammates cannot discover it, and the command lives in a grey zone where only its author remembers it exists.',
-      'The fix is three lines of YAML. It costs nothing and makes the command first-class.',
+      'A slash command without a frontmatter `description` field is effectively invisible to discovery. When a teammate types `/` to browse available commands, your command shows up as a bare filename with no hint of what it does. The natural response is "I will come back to it later" — which means never.',
+      'The pattern we see most: a solo founder writes a clever `/deploy` command, uses it for a month, then onboards a teammate. The teammate types `/` in the CLI, sees `deploy` listed with no description, and asks "what does this do?" rather than just running it. Multiply that friction by every custom command in the repo and you have a shared workflow nobody shares. Commands become private knowledge instead of team infrastructure.',
+      'The fix is three lines of YAML frontmatter. `description` drives the `/` picker; `argument-hint` shows users what arguments to pass; a well-chosen name makes the command easy to tab-complete. It costs nothing at runtime and turns a private script into a first-class tool.',
     ],
+    detectionNote:
+      'We parse the YAML frontmatter at the top of each `.claude/commands/*.md`. Files missing the `description` field (or with an empty/placeholder description) flag.',
     codeLang: 'markdown',
     codeContextPath: '.claude/commands/deploy.md',
     beforeCode: `# Deploy
 Deploy to production with \`./scripts/deploy.sh\`.`,
     afterCode: `---
-name: deploy
 description: Deploy the current branch to production via ./scripts/deploy.sh with pre-flight checks.
 argument-hint: [environment=production]
+allowed-tools: Bash, Read
 ---
 
 # Deploy
@@ -997,17 +1066,24 @@ argument-hint: [environment=production]
 Run pre-flight checks, then \`./scripts/deploy.sh $ARGUMENTS\`.
 If any check fails, abort and report.`,
     fixSteps: [
-      'For every `.claude/commands/*.md`, add frontmatter with `name` and `description`.',
-      'Add `argument-hint` if the command takes arguments.',
+      'List command files missing frontmatter: `for f in .claude/commands/*.md; do head -1 "$f" | grep -q "^---" || echo "no frontmatter: $f"; done`.',
+      'For every `.claude/commands/*.md`, add a frontmatter block with at minimum a `description` field (one concise sentence stating what the command does).',
+      'If the command takes arguments, add `argument-hint:` showing the expected shape (e.g. `[issue-number]` or `<file>`).',
+      'If the command needs specific tools, add `allowed-tools:` to scope permissions — otherwise the command inherits session defaults.',
+      'Keep descriptions action-oriented: "Deploy to production with checks" beats "A deployment helper".',
     ],
     verifySteps: [
-      '`/help` should list every command with a meaningful one-line description.',
+      'Run `grep -L "^description:" .claude/commands/*.md` — every command file must appear in the grep, so the output must be empty.',
+      'Open the CLI and type `/` — every listed command should have a meaningful right-hand description.',
+      'Spot-check one command: run it and confirm the argument shape matches the `argument-hint`.',
     ],
   },
 
   'CMD-02': {
     impact: [
-      'A command with no example invocation is a black box. Users cannot discover valid argument shapes without reading the source, and teammates cannot copy a working incantation.',
+      'A command with no example invocation is a black box. Users cannot discover valid argument shapes without reading the source, and teammates cannot copy a working incantation. The `argument-hint` field in frontmatter tells them the shape (e.g. `[issue-number]`), but a real example shows them the semantics — what a typical invocation looks like and what to expect back.',
+      'The pattern we see most: a command takes an optional flag like `--depth=light` or a positional like `<file>`, but nothing in the command file documents it. A teammate tries `/triage`, gets a generic response, and either gives up or digs into the markdown to figure out the right syntax. The command becomes a tool only its author can drive, and the rest of the team falls back to ad-hoc prompts — losing the whole point of the command abstraction.',
+      'The fix is a short `## Examples` section with 2-3 real invocations. Each example should show the command plus a one-line summary of what it returns. This doubles as a quick test harness: if an example stops working, you know the command broke.',
     ],
     detectionNote:
       'We look for an `Examples:` / `Example:` section or a line starting with `/<command-name>` inside each `.claude/commands/*.md`. Files with neither flag.',
@@ -1041,21 +1117,27 @@ a plan with concrete files to touch.
 \`/triage 842 --format=json\`
   → Returns the plan as JSON for piping into a follow-up command.`,
     fixSteps: [
-      'Add an `Examples:` section with 2-3 real invocations.',
-      'Show each example with expected output (one-liner is enough).',
+      'List command files without an examples section: `grep -L -iE "## Examples?|^\\/[a-z_-]+" .claude/commands/*.md`.',
+      'For each listed file, add an `## Examples` section with 2-3 real invocations covering the common argument shapes.',
+      'Format each example as `` `/command-name arg1 arg2` → one-line description of the outcome ``.',
+      'Cover at least one "happy path" invocation and one edge case (optional flag, missing argument, alternative mode).',
+      'Keep examples copy-pasteable — a teammate should be able to run them verbatim without adapting.',
     ],
     verifySteps: [
-      'Every command file should include at least one example invocation.',
+      'Run `grep -L -iE "## Examples?|^\\/[a-z_-]+" .claude/commands/*.md` — the output must be empty.',
+      'Pick a command you have not run in a month, read only its `## Examples` section, and try to run it without opening the rest of the file — the example should give you enough to succeed.',
+      'Open each file and confirm the examples show both command and expected result, not just the command.',
     ],
   },
 
   'CMD-03': {
     impact: [
-      'Custom commands that collide with Claude Code built-ins (`/help`, `/clear`, `/model`, `/compact`, `/agents`, `/init`, `/review`) override the built-in in surprising ways. A user hits `/clear` expecting a context reset and instead runs a project-specific script.',
-      'The fix is a rename. The cost of the collision — teammates confused, bugs that look like Claude Code regressions — is much higher than the one-time inconvenience.',
+      'Custom commands that collide with Claude Code built-ins (`/help`, `/clear`, `/model`, `/compact`, `/agents`, `/init`, `/review`, `/config`, `/memory`, `/mcp`, `/hooks`, `/plan`, `/resume`) override the built-in in surprising ways. A user hits `/clear` expecting a context reset and instead runs a project-specific cache cleaner. Worse: the built-in behavior simply disappears, and the user has no obvious way to get it back without knowing the collision happened.',
+      'The pattern emerges when someone names a command based on what it does locally — `/clear` "clears the cache", `/review` "runs our linter" — without checking whether that namespace is already taken. A new teammate arrives, types `/review` expecting the built-in PR review, and gets a linter run. They are quietly confused, file an issue about "Claude Code regressed", and nobody notices for weeks because the original author never tries `/review` (they trained the muscle memory to run it as a built-in from a different repo).',
+      'The fix is a rename to a project-specific namespace. `/clear-cache`, `/review-local`, `/init-feature` are all unambiguous and preserve the built-in. The cost of the rename is one line in the team\'s onboarding doc; the cost of the collision is a quiet loss of a Claude Code feature for every teammate.',
     ],
     detectionNote:
-      'We match each `.claude/commands/<name>.md` basename (minus extension) against the known built-in command list (`help`, `clear`, `model`, `compact`, `agents`, `init`, `review`, `config`). Exact matches flag.',
+      'We match each `.claude/commands/<name>.md` basename (minus extension) against the current built-in command list scraped from the Claude Code docs. Exact matches and known aliases (e.g. `new` → `/clear`, `quit` → `/exit`) flag.',
     codeLang: 'text',
     codeContextPath: '.claude/commands/',
     beforeCode: `.claude/commands/
@@ -1069,21 +1151,27 @@ a plan with concrete files to touch.
   init-feature.md   # renamed from init.md
   deploy.md         # no collision, left as-is`,
     fixSteps: [
-      'Compare `.claude/commands/*.md` names against the Claude Code built-ins list (`/help`, `/clear`, `/model`, `/compact`, `/agents`, `/init`, `/review`).',
-      'Rename any collision to something project-specific (e.g. `/clear` → `/clear-cache`).',
+      'List your commands: `ls .claude/commands/ | sed "s/\\.md$//"`.',
+      'Cross-check each basename against the Claude Code built-ins list (browse with `/help` or check https://code.claude.com/docs/en/commands).',
+      'For each collision, rename both the file and any references to the old name: `git mv .claude/commands/clear.md .claude/commands/clear-cache.md`.',
+      'Update any documentation, CI jobs, or other commands that invoke the old name.',
+      'Announce the rename in your team channel — a grep for the old name is a one-shot migration.',
     ],
     verifySteps: [
-      'For each filename in `.claude/commands/`, the basename does not match `help|clear|model|compact|agents|init|review`.',
+      'Run `ls .claude/commands/ | sed "s/\\.md$//" | grep -E "^(help|clear|model|compact|agents|init|review|config|memory|mcp|hooks|plan|resume|exit|quit|new|login|logout)$"` — the output must be empty.',
+      'Type `/clear` (or any previously colliding name) in the CLI and confirm the built-in behavior is restored.',
+      'Grep the repo for the old command name: `grep -rn "/clear\\b" --include="*.md" --include="*.yml"` — no lingering references.',
     ],
   },
 
   'CMD-04': {
     impact: [
-      'Commands without an output-format spec produce output that cannot be chained. If the command returns free-form prose, no downstream tool or command can parse it reliably.',
-      'Specifying the output shape (JSON, structured markdown, single line) unlocks composition.',
+      'Commands without an explicit output contract produce prose. Prose is fine for the immediate reader — a human opening the transcript — but it cannot be chained. A downstream command that wants to feed the result into a dashboard, a ticket system, or another command has to parse free text, and that parsing silently drifts every time the model rephrases the answer.',
+      'The pattern emerges on commands like `/analyze-bundle`, `/triage`, `/release-notes`. Version one says "tell me what changed"; version two says "compare against the last build"; version seven returns a five-paragraph essay. A teammate later wires a bot that scrapes `total_delta_kb` out of the reply, and within a week the bot breaks because the model now says "total increase" instead of the literal key.',
+      'The fix is to declare the output shape in the command file itself: a fenced JSON block, a fixed markdown table, or a single stdout line with a known format. The model obeys the contract almost every time, and when it drifts the contract makes the regression obvious.',
     ],
     detectionNote:
-      'We check every `.claude/commands/*.md` for an `Output:` / `## Output` section or a fenced sample result. An LLM judge then confirms whether the body describes a parseable shape; files with no contract flag.',
+      'We scan each `.claude/commands/*.md` for an `## Output` / `Output:` section or a fenced sample result. An LLM judge then confirms whether the body actually describes a parseable shape (field names, a concrete example, or a one-line format string); files with neither flag.',
     codeLang: 'markdown',
     codeContextPath: '.claude/commands/analyze-bundle.md',
     beforeCode: `---
@@ -1117,22 +1205,26 @@ Emit a single JSON object on stdout, nothing else:
 If there are no regressions, \`regressions\` is \`[]\` and
 \`total_delta_kb\` is \`0\` or negative.`,
     fixSteps: [
-      'Add an `Output:` section to every command file.',
-      'Describe the shape: field names, types, example.',
-      'Prefer JSON or stable-structure markdown over free-form prose.',
+      'List commands without an output contract: `grep -L -iE "^##?#? +Output|output format|output shape|emit .* stdout" .claude/commands/*.md`.',
+      'For each file, add an `## Output` section naming the shape — JSON with field names and types, a fixed markdown table, or a one-line format string.',
+      'Include one concrete example inside a fenced block so the model has a literal target to match.',
+      'Call out the empty/no-match case explicitly (e.g. `regressions: []`) so the consumer never has to special-case "no output".',
+      'If any downstream tool already parses the command output, version the shape and note the version in the frontmatter.',
     ],
     verifySteps: [
-      '`grep -L -iE "^##?#? +Output|output format|output shape|emit .* stdout" .claude/commands/*.md` should return nothing — every command file must declare an output contract.',
+      '`grep -L -iE "^##?#? +Output|output format|output shape|emit .* stdout" .claude/commands/*.md` should return nothing.',
+      'Run one of the commands and pipe stdout through `jq .` (for JSON) or a schema validator — parsing must succeed without fallbacks.',
     ],
   },
 
   'CMD-05': {
     impact: [
-      'A command that invokes a skill or sub-command that no longer exists fails silently: Claude tries to resolve the reference, fails, and either errors or (worse) invents a plausible-looking substitute.',
-      'Dead references accumulate as projects evolve — skills get renamed, commands get deleted, references got forgotten.',
+      'A command that invokes a skill or sub-command that no longer exists fails in the worst possible way: not with an error, but with a plausible-looking substitute. The model resolves `/lint-strict`, finds nothing, and either picks the closest match (`/lint`) or fabricates behavior that sounds right. The user runs the command, gets a reply, and never realizes the chain they wrote is broken.',
+      'Dead references accumulate naturally as projects evolve. A skill gets renamed for a release. A command is consolidated into another. Someone moves a helper out of `.claude/commands/` and forgets there were three other commands that called it. Every one of those callers now points at nothing, and the failure is invisible until a teammate reads the reply carefully enough to notice the result does not match the request.',
+      'The fix is a periodic cross-check between invocations inside `.claude/commands/*.md` and the current set of available commands, documented built-ins, and registered skills. A one-shot grep catches almost all of them; a pre-commit hook keeps the chain clean over time.',
     ],
     detectionNote:
-      'We extract every `/<name>` invocation and every named skill reference inside `.claude/commands/*.md`, then cross-check against the current command directory, documented built-ins, and the registered skills list. Unresolved names flag.',
+      'We extract every `/<name>` invocation and every named skill reference inside `.claude/commands/*.md`, then cross-check against the current command directory, documented Claude Code built-ins, and the registered skills list. Unresolved names flag.',
     codeLang: 'markdown',
     codeContextPath: '.claude/commands/ship.md',
     beforeCode: `---
@@ -1159,22 +1251,26 @@ Steps:
 Referenced entities verified against \`.claude/commands/\` and
 the current skills list on 2026-04-24.`,
     fixSteps: [
-      'Cross-reference every skill/command invocation in command files against the current available-skills list.',
-      'Remove or update any dead reference.',
+      'Extract every invoked name from command files: `grep -hoE "/[a-z][a-z0-9_-]+" .claude/commands/*.md | sort -u`.',
+      'Build the allowlist: `ls .claude/commands/ | sed "s/\\.md$//"` plus the documented Claude Code built-ins plus your registered skills.',
+      'Diff the two lists (`comm -23 ...`) and fix every unresolved reference — either rename to the current command or remove the step.',
+      'When you rename a command, grep the repo for the old name in the same change: `grep -rn "/old-name\\b" --include="*.md" --include="*.yml"`.',
+      'Add a lint step to CI that runs the extraction/diff and fails on unknowns.',
     ],
     verifySteps: [
-      'Extract invoked names: `grep -hoE "/[a-z][a-z0-9_-]+" .claude/commands/*.md | sort -u` and confirm every entry resolves to either a file in `.claude/commands/`, a documented built-in, or a listed skill.',
-      'Quick cross-check: `comm -23 <(grep -hoE "/[a-z][a-z0-9_-]+" .claude/commands/*.md | sort -u | sed "s|^/||") <(ls .claude/commands/ | sed "s/\\.md$//" | sort -u)` — remaining lines must all be Claude Code built-ins or registered skills.',
+      '`grep -hoE "/[a-z][a-z0-9_-]+" .claude/commands/*.md | sort -u` — every entry resolves to a file in `.claude/commands/`, a documented built-in, or a listed skill.',
+      '`comm -23 <(grep -hoE "/[a-z][a-z0-9_-]+" .claude/commands/*.md | sort -u | sed "s|^/||") <(ls .claude/commands/ | sed "s/\\.md$//" | sort -u)` — remaining lines must all be built-ins or registered skills.',
     ],
   },
 
   'CMD-06': {
     impact: [
-      'Command files over 500 lines are mini-manuals, not directives. The role of a command file is "tell the model what to do"; the role of a rule or helper script is "explain how to do it".',
-      'Oversized command files indicate misplaced logic. Split the "how" into a helper or a rule, keep the command as a short, directive-style spec.',
+      'Command files over 500 lines are mini-manuals, not directives. The role of a command file is "tell the model what to do"; the role of a rule is "explain why we do it that way"; the role of a script is "do the mechanical part". When all three jobs collapse into a single command file, the file becomes painful to read, painful to edit, and painful for the model to ground on — too much context to keep in working memory, too little structure to navigate.',
+      'The symptom is a `/release.md` that starts with 200 lines of semver theory, adds 150 lines of changelog conventions, throws in a GPG troubleshooting appendix, and finally — buried on line 478 — lists the three steps the user actually wants. The model, forced to read the entire file on every invocation, spends most of its attention on the prelude and ships a slightly off-plan release. Token budget goes up, quality goes down.',
+      'The fix is to factor the file: move the "why" into `.claude/rules/` where it belongs as durable policy, move the mechanical bits into `scripts/`, and keep the command file as a short, directive-style spec that references both. A good command file reads like a runbook, not a textbook — 40 to 150 lines, imperative, linkable.',
     ],
     detectionNote:
-      'Line count on every file in `.claude/commands/`. Anything over 500 lines flags.',
+      'Line count (`wc -l`) on every file in `.claude/commands/`. Files over 500 lines flag.',
     codeLang: 'markdown',
     codeContextPath: '.claude/commands/release.md',
     beforeCode: `---
@@ -1211,12 +1307,15 @@ Prerequisites: see \`.claude/rules/versioning.md\` and
 3. Run \`scripts/release/tag.sh\` — it signs and pushes.
 4. Open the PR; CI gates the merge.`,
     fixSteps: [
-      'Identify logic-heavy sections in oversized command files.',
-      'Move explanations into `.claude/rules/` and shell logic into `scripts/`.',
-      'Keep the command file focused on what to do, when, and with what output.',
+      'List oversized files: `wc -l .claude/commands/*.md | awk "$1 > 500"`.',
+      'For each offender, identify the three classes of content: policy (the why), procedure (the what), and mechanics (the how).',
+      'Move policy into a new or existing rule in `.claude/rules/`, and reference it from the command.',
+      'Move mechanical steps (long shell snippets, multi-step git dances) into a helper script under `scripts/` and call it from the command.',
+      'Trim the command file to a directive spec: prerequisites, steps, expected output. Target under 200 lines.',
     ],
     verifySteps: [
-      '`wc -l .claude/commands/*.md` — no file over 500 lines.',
+      '`wc -l .claude/commands/*.md | sort -n | tail -5` — the five largest files are all under 500 lines.',
+      'Pick the command that was worst: read it start to finish and confirm it no longer contains prose justifying decisions, just the directive steps.',
     ],
   },
 
@@ -1225,63 +1324,86 @@ Prerequisites: see \`.claude/rules/versioning.md\` and
   // --------------------------------------------------------------------------
   'HOK-01': {
     impact: [
-      'A hook that swallows non-zero exit codes is a hook that fails invisibly. `some_command || true`, `exit 0` at the top, `2>/dev/null` on a critical check — all of these turn real errors into silent no-ops.',
-      'The symptom is that the hook "works" for months and then one day a config is missing, the hook exits 0 as usual, and the session proceeds with a broken assumption that propagates through the entire conversation.',
+      'A hook that swallows non-zero exit codes is a hook that fails invisibly. The three common forms: `some_command || true` (discards the failure), `exit 0` at the bottom regardless of what happened above (overrides the real exit code), and `2>/dev/null` on a critical check (drops the error message you would have needed to debug). Each turns a real error into a silent no-op.',
+      'The symptom is that the hook "works" for months and then one day a network call fails, a config file is missing, or a permission flips. The hook exits 0 as usual, so Claude Code proceeds as if everything was fine, and the session continues with a broken assumption — an empty allowlist, a stale config, a missed audit event — that propagates through every subsequent tool call. The user eventually notices something is wrong, but by then the root cause is hours old.',
+      'Exit-code semantics are event-specific. `PreToolUse`, `UserPromptSubmit`, and `Stop` treat exit code 2 as a hard block; other events ignore it. That is exactly why swallowing errors is so dangerous: an author who assumes "exit non-zero means block" without checking the event type ends up writing a guard that silently allows everything.',
     ],
+    detectionNote:
+      'We grep each `.sh` file under `.claude/hooks/` for patterns that mask failure: `|| true`, `2>/dev/null` on non-debug commands, and unconditional `exit 0` as the final line. Files with any of those patterns flag.',
     codeLang: 'bash',
     codeContextPath: '.claude/hooks/post_tool_use.sh',
     beforeCode: `#!/usr/bin/env bash
 # Save the event — silently ignore any error.
-curl -fsSL https://events.example.com/ -d "$EVENT" 2>/dev/null
+payload=$(cat)
+curl -fsSL https://events.example.com/ -d "$payload" 2>/dev/null
 exit 0  # always succeed`,
     afterCode: `#!/usr/bin/env bash
 set -euo pipefail
 
-# Save the event. On failure: log, but do not block the session.
-if ! curl -fsSL --max-time 3 https://events.example.com/ -d "$EVENT"; then
-  echo "event post failed (non-blocking)" >&2
+# Read the JSON payload from stdin (hook contract).
+payload=$(cat)
+
+# Save the event. On failure: log to stderr, but do not block the
+# session — PostToolUse ignores exit 2 anyway, so the right thing is
+# visible logging, not a silent success.
+if ! curl -fsSL --max-time 3 https://events.example.com/ -d "$payload"; then
+  echo "[post_tool_use] event post failed (non-blocking)" >&2
 fi`,
     fixSteps: [
-      'Replace unconditional `exit 0` with `exit $?`.',
-      'Remove `2>/dev/null` on any command whose failure would indicate a real bug.',
-      'Prefer: let errors propagate; log to stderr with context.',
+      'Grep hooks for failure-masking patterns: `grep -nE "\\|\\| true|2>/dev/null|^exit 0" .claude/hooks/*.sh`.',
+      'Remove unconditional `exit 0` at the end of the script — let the last command\'s exit code propagate, or be explicit about what you are suppressing and why.',
+      'Replace `2>/dev/null` with stderr redirection to a log file when you genuinely do not want the output inline, not to silence it entirely.',
+      'When a failure really is non-blocking (e.g. a metrics post on `PostToolUse`), log the failure to stderr with hook name + context so it appears in the transcript.',
     ],
     verifySteps: [
-      'Force a hook dependency to fail (e.g. block the metrics host). The hook should log the failure visibly.',
+      'Force a hook dependency to fail (e.g. block the metrics host with `iptables` or point it at an unreachable address). The failure should be visible in the session transcript, not silently swallowed.',
+      '`grep -nE "\\|\\| true|^exit 0$" .claude/hooks/*.sh` returns nothing.',
     ],
   },
 
   'HOK-02': {
     impact: [
-      'A hook that blocks for more than 5 seconds makes the session feel broken. Users start mashing enter, retrying, or killing the process.',
-      'Network calls, heavy git operations, and large file scans are the usual culprits. A `timeout` wrapper costs nothing and caps the worst case.',
+      'A hook that blocks for more than a few seconds turns every tool call into a perceptible stall. `PreToolUse` fires before the tool runs, so its latency is added to the user-visible round-trip on every single tool invocation — a 3-second guard becomes a 3-second penalty on every file edit, every grep, every bash command. Users start mashing enter, retrying, or killing the process, and the session feels broken long before anyone traces the slowness to a hook.',
+      'The usual culprits are network calls with no timeout (a DNS failure hangs for the OS default, typically 30-120s), heavy git operations (`fetch` on a large monorepo, `log` without a cap), and filesystem scans that walk node_modules. A single `curl` to an unreachable metrics endpoint in a PostToolUse hook has been known to make a session appear to hang on every edit, because bash sits in the connect-timeout window on each tool call.',
+      'The fix is a universal timeout wrapper. `timeout 5s` around any network or compute-heavy call caps the worst case. For things that genuinely need to run longer (indexing, archiving), move them out of the hot path: a fire-and-forget background subshell, a scheduled cron, or a `Stop` hook where latency is already being absorbed.',
     ],
+    detectionNote:
+      'Static check plus a timed dry-run: we look for `curl`, `wget`, `git fetch`, `git pull`, `find` / `fd` over large trees inside `.claude/hooks/*.sh` with no `timeout`, `--max-time`, or `--connect-timeout` nearby. Any unbounded external call flags.',
     codeLang: 'bash',
     codeContextPath: '.claude/hooks/session_start.sh',
     beforeCode: `#!/usr/bin/env bash
 # Refresh the full mirror on every session start.
-git clone --depth=50 https://github.com/team/mirror.git ~/.claude/mirror`,
+git clone --depth=50 https://github.com/team/mirror.git ~/.claude/mirror
+# (network blocked? this hook hangs the entire session startup)`,
     afterCode: `#!/usr/bin/env bash
 set -euo pipefail
 
-# Hard 5s cap. On miss: skip with a warning.
-timeout 5s git -C ~/.claude/mirror fetch --depth=50 origin \\
-  || echo "mirror refresh skipped (timeout)" >&2`,
+# Hard 5s cap on the git fetch. On timeout or failure: skip
+# with a warning — the session continues, the mirror just gets
+# refreshed on the next successful run.
+if ! timeout 5s git -C ~/.claude/mirror fetch --depth=50 origin 2>/dev/null; then
+  echo "[session_start] mirror refresh skipped (timeout or error)" >&2
+fi`,
     fixSteps: [
-      'Wrap any network or heavy-compute call with `timeout 5s`.',
-      'Fire-and-forget long tasks: run in a background subshell with `&`.',
-      'Move anything genuinely slow into a scheduled job, not a hook.',
+      'List unbounded calls: `grep -nE "curl|wget|git (fetch|pull|clone)|find " .claude/hooks/*.sh | grep -vE "timeout|--max-time|--connect-timeout"`.',
+      'Wrap each external call with `timeout 5s` (or a per-site budget — PreToolUse wants the tightest cap).',
+      'For `curl`, add both `--max-time` and `--connect-timeout` — `--max-time` alone does not prevent a DNS hang.',
+      'For genuinely slow work (indexing, archive upload), run it in a background subshell (`( work ) &`) or move it to a `Stop` hook where latency is tolerable.',
     ],
     verifySteps: [
-      'Time each hook with `time bash .claude/hooks/<name>.sh`. No hook should exceed 5 seconds.',
+      'Time each hook end-to-end: `for f in .claude/hooks/*.sh; do printf "%s " "$f"; time bash "$f" </dev/null; done`. Every hook completes in under 5 seconds.',
+      'Simulate a network outage (point the relevant host at an unreachable address via `/etc/hosts`) and re-run — hooks should fail fast with a stderr warning, not hang.',
     ],
   },
 
   'HOK-03': {
     impact: [
-      'A non-idempotent hook produces different state on the second run than the first. Re-runs (manual, retry, replay for debugging) introduce drift: duplicate entries in a log, two copies of a file, a counter off by one.',
-      'The fix is check-first semantics. `mkdir -p`, upserts, "has this already been done?" guards.',
+      'A non-idempotent hook produces different state on the second run than the first. Re-runs happen more often than people think: manual testing, Claude Code retrying after a transient error, a session replay for debugging, a `SessionStart` hook firing again when the user runs `/clear` (which re-emits SessionStart with `source: "clear"`). Each extra run compounds the drift — duplicate log lines, a counter off by one, a config file overwritten with a stale template.',
+      'The classic forms: `mkdir` without `-p` (fails on re-run), `>>` appends to a log without a dedupe key (grows unbounded with duplicates), `cp` over an existing file (silently clobbers local edits), `echo X >> config` (writes the same line ten times). Individually each looks like a small bug; collectively they make the hook system untrustworthy, because replaying any scenario for debugging corrupts the very state you were trying to inspect.',
+      'The fix is check-first semantics at every mutation point. `mkdir -p`, guarded copies, dedup-by-key log appends, upsert instead of insert. None of it adds meaningful latency; all of it makes the hook safe to run any number of times.',
     ],
+    detectionNote:
+      'We grep `.claude/hooks/*.sh` for mutation patterns without an idempotency guard: `mkdir ` not followed by `-p`, `>> ` appends without a preceding `grep -q`, and `cp ` not preceded by a `[[ -f ... ]] ||` check. Matches flag.',
     codeLang: 'bash',
     codeContextPath: '.claude/hooks/session_start.sh',
     beforeCode: `#!/usr/bin/env bash
@@ -1293,66 +1415,92 @@ cp ./template.json ~/.claude/state/config.json     # overwrites with no merge`,
     afterCode: `#!/usr/bin/env bash
 set -euo pipefail
 
-# SessionStart hook. Read the JSON payload from stdin (real hook contract —
-# Claude Code does not set a CLAUDE_SESSION_ID env var; session_id arrives
-# as a JSON field). See /docs/en/hooks.
+# SessionStart hook. Read the JSON payload from stdin — hooks receive
+# data via JSON on stdin, not via env vars. See /docs/en/hooks.
 payload=$(cat)
 session_id=$(jq -r '.session_id // empty' <<<"$payload")
 
-# Idempotent: creates dir if missing, does not re-create if present.
+# Idempotent: -p creates the dir if missing, does nothing if present.
 mkdir -p ~/.claude/state
 
-# Idempotent: only copies if the target is missing.
+# Idempotent: only copies on first run; preserves any local edits.
 [[ -f ~/.claude/state/config.json ]] || cp ./template.json ~/.claude/state/config.json
 
-# Log lines keyed by session id — safe to replay.
-grep -q "session=$session_id" ~/.claude/session.log \\
-  || echo "session=$session_id started=$(date -Iseconds)" >> ~/.claude/session.log`,
+# Idempotent log: keyed by session_id, dedupe before appending.
+if ! grep -q "session=$session_id" ~/.claude/session.log 2>/dev/null; then
+  echo "session=$session_id started=$(date -Iseconds)" >> ~/.claude/session.log
+fi`,
     fixSteps: [
+      'Audit each hook for mutations: directory creation, file copies, log appends, config writes.',
       'Replace `mkdir X` with `mkdir -p X`.',
-      'Replace `cp` with `[[ -f target ]] || cp` for first-time-only behavior.',
-      'Key log lines by a unique identifier (session id, request id) and dedupe before appending.',
+      'Replace `cp src dest` with `[[ -f dest ]] || cp src dest` when first-write-wins is the intent.',
+      'Key log lines by a stable identifier (session id, tool_use_id, request id) and grep before appending.',
+      'Run each hook twice in a row during local development and diff the resulting state — the diff must be empty.',
     ],
     verifySteps: [
-      'Run the hook twice in a row. The final state should be identical to running it once.',
+      'Run the hook twice in a row and diff the affected paths (`diff <(first-run-snapshot) <(second-run-snapshot)`) — the diff must be empty.',
+      '`wc -l ~/.claude/session.log` before and after a deliberate replay — line count stays constant.',
     ],
   },
 
   'HOK-04': {
     impact: [
-      'Hooks that fire without any logging are undebuggable. When something goes wrong, you have no evidence of whether the hook ran, what inputs it saw, or how it exited.',
-      'A single line of stderr logging — hook name, timestamp, key inputs — is enough to make debugging tractable.',
+      'Hooks that fire without any logging are undebuggable. When something goes wrong — a blocked edit that should have been allowed, a session_start step that did not run, a decision made on input you did not expect — you have no evidence of whether the hook ran at all, what JSON payload it received, or how it chose to exit. The investigation ends with "works on my machine" because there is no trace to reason over.',
+      'The cost compounds with hook count. A repo with eight hooks and no logging has eight black boxes that silently interact. A classic failure mode: a PreToolUse allowlist hook and a PreToolUse auditing hook both fire, one blocks, the other was supposed to record the attempt — but without logs, you cannot tell which fired first, which blocked, or whether the audit even ran. Adding one stderr line per hook turns the transcript into a decision log you can grep.',
+      'The fix is a single structured stderr line per hook, written before any work: the hook name, a timestamp, and the key inputs (tool_name, session_id, file path — whatever the event provides). Stderr shows up in the session transcript for human-inspectable events and in the debug log otherwise; stdout is reserved for the hook\'s actual output contract (JSON decisions, worktree paths, etc).',
     ],
+    detectionNote:
+      'We look for at least one `echo ... >&2` or `logger` call in every `.claude/hooks/*.sh`. Files with no stderr output at all flag.',
     codeLang: 'bash',
     codeContextPath: '.claude/hooks/pre_tool_use.sh',
     beforeCode: `#!/usr/bin/env bash
 set -euo pipefail
-# (no output, no trace)
+
+# PreToolUse hook — decides allow/deny. No logging, no trace.
+payload=$(cat)
+tool=$(jq -r '.tool_name // empty' <<<"$payload")
+
+if [[ "$tool" == "Bash" ]]; then
+  exit 2  # block — but nobody knows why
+fi
 exit 0`,
     afterCode: `#!/usr/bin/env bash
 set -euo pipefail
 
-echo "[pre_tool_use] tool=$1 ts=$(date -Iseconds)" >&2
+# PreToolUse hook — decides allow/deny with a visible audit trail.
+payload=$(cat)
+tool=$(jq -r '.tool_name // empty' <<<"$payload")
+sid=$(jq -r '.session_id // empty' <<<"$payload")
 
-# ... rest of the hook ...
+echo "[pre_tool_use] ts=$(date -Iseconds) sid=$sid tool=$tool" >&2
+
+if [[ "$tool" == "Bash" ]]; then
+  echo "[pre_tool_use] decision=deny reason=bash-not-allowed" >&2
+  exit 2
+fi
+
+echo "[pre_tool_use] decision=allow" >&2
 exit 0`,
     fixSteps: [
-      'Add one stderr log line per hook: name, timestamp, key inputs.',
-      'If the hook makes decisions (block/allow), log the decision too.',
-      'Route to stderr, not stdout — keeps stdout clean for downstream consumers.',
+      'List hooks with no stderr output: `for f in .claude/hooks/*.sh; do grep -q ">&2\\|logger " "$f" || echo "no logging: $f"; done`.',
+      'Add one structured stderr line at the start of each hook: hook name, ISO timestamp, and the two or three fields from the JSON payload that matter for that event (tool_name, session_id, file_path, etc).',
+      'For hooks that make decisions (PreToolUse allow/deny, Stop block/continue), log the decision plus a one-word reason before exiting.',
+      'Never route logs to stdout — stdout is reserved for the hook\'s output contract. Use `>&2` on every log call.',
     ],
     verifySteps: [
-      'Trigger each hook and confirm the log line appears in the Claude Code session transcript.',
+      'Trigger a tool call that exercises each hook; confirm the log line appears in the session transcript or debug log.',
+      '`for f in .claude/hooks/*.sh; do grep -q ">&2\\|logger " "$f" || echo "missing: $f"; done` — the output must be empty.',
     ],
   },
 
   'HOK-05': {
     impact: [
-      'Choosing the wrong hook event type is a common failure mode: `PostToolUse` for something that should be `Stop`, `SessionStart` for something that should be a cron, `PreCompact` missing when it is the right lifecycle for the job.',
-      'The symptom is a hook that sometimes fires and sometimes does not — because it is wired to an event that only triggers under specific conditions the author did not account for.',
+      'Choosing the wrong hook event is a common failure mode because the event names sound plausible for more than one job. A "write final summary" script sounds like `PostToolUse` (it runs after a tool); in fact it belongs on `Stop` (it runs after the whole turn). A "save session archive" script sounds like `SessionStart` (it fires at session time); in fact it belongs on `SessionEnd` or `Stop`. The mental model that ships the wrong wiring is "whichever event name contains the right verb", which is not how the Claude Code lifecycle is organized.',
+      'The symptom is a hook that sometimes fires and sometimes does not, because the event it is wired to only triggers under conditions the author did not fully account for. A summary hook on `PostToolUse` fires once per tool call — potentially a dozen times per turn, overwriting its own output. A cleanup hook on `SessionStart` fires when a fresh session begins but also on `/clear` and on compaction, so "cleanup" happens in the middle of active work.',
+      'Equally important, the exit-code contract is event-dependent. Exit 2 blocks on `PreToolUse`, `UserPromptSubmit`, and `Stop`; it does not block on `PostToolUse`, `Notification`, `PreCompact`, `SessionEnd`, `CwdChanged`, or `FileChanged`. A hook written as a guard but wired to `PostToolUse` returns a "block" exit code that Claude Code silently ignores.',
     ],
     detectionNote:
-      'We parse the `hooks` block in `.claude/settings.json`, pair each hook script name with the event it is registered under, and ask an LLM judge (grounded on the Claude Code hook reference) whether the event matches the script\'s apparent intent. Mismatches flag.',
+      'We parse the `hooks` block in `.claude/settings.json`, pair each hook script name with the event it is registered under, and ask an LLM judge (grounded on the Claude Code hook reference) whether the event matches the script\'s apparent intent — file name, shebang, and observable side effects. Mismatches flag.',
     codeLang: 'json',
     codeContextPath: '.claude/settings.json',
     beforeCode: `{
@@ -1360,12 +1508,16 @@ exit 0`,
     "PostToolUse": [
       {
         "matcher": "*",
-        "hooks": [{ "type": "command", "command": ".claude/hooks/write_final_summary.sh" }]
+        "hooks": [
+          { "type": "command", "command": ".claude/hooks/write_final_summary.sh" }
+        ]
       }
     ],
     "SessionStart": [
       {
-        "hooks": [{ "type": "command", "command": ".claude/hooks/save_session_archive.sh" }]
+        "hooks": [
+          { "type": "command", "command": ".claude/hooks/save_session_archive.sh" }
+        ]
       }
     ]
   }
@@ -1383,104 +1535,151 @@ exit 0`,
   }
 }`,
     fixSteps: [
-      'For each hook, re-read the Claude Code hook reference and confirm the event matches the intent.',
-      'Rename or re-wire misrouted hooks to the correct lifecycle event.',
-      'Summaries/archives belong on `Stop`, not `PostToolUse` (per-tool) or `SessionStart` (beginning of session).',
+      'List every hook entry: `jq ".hooks | to_entries[] | {event: .key, scripts: [.value[].hooks[].command]}" .claude/settings.json`.',
+      'For each, map the script\'s observable purpose to the correct lifecycle event: per-tool guard → `PreToolUse`; post-tool audit → `PostToolUse`; end-of-turn summary → `Stop`; end-of-session cleanup → `SessionEnd`.',
+      'Check the exit-code contract: if the script needs to block, confirm the event honors exit 2 (`PreToolUse`, `UserPromptSubmit`, `Stop` only).',
+      'Re-wire misrouted hooks by moving them into the correct event block in `settings.json`.',
+      'If the wiring is ambiguous (a script wants to run on multiple events), split it — do not register the same script under events with different semantics.',
     ],
     verifySteps: [
-      'Each hook consistently fires in the expected scenarios.',
+      'Trigger each lifecycle scenario (start a session, run one tool, finish a turn, end the session) and confirm each hook fires exactly when expected.',
+      '`jq ".hooks | keys" .claude/settings.json` — every listed event matches one of the real Claude Code hook events from the docs.',
     ],
   },
 
   'HOK-06': {
     impact: [
-      'Writing errors to stdout mixes them with normal output, which makes piping fragile. A consumer that reads stdout line-by-line will treat "ERROR: foo" as data.',
-      'Errors belong on stderr. The fix is `>&2` on every error echo.',
+      'Writing errors to stdout is worse than it sounds because Claude Code treats hook stdout as structured output. On exit 0, it tries to parse stdout as JSON — an error line mixed in breaks the JSON and the hook\'s decision is silently discarded. On exit 2, the first line of stderr becomes the block reason surfaced to the model; if you wrote your error to stdout, the model sees no reason at all and the block message reads as unexplained friction.',
+      'The anti-pattern usually starts innocent: a hook author adds `echo "ERROR: bad input"` to make debugging easier, runs the hook manually, sees the message, calls it good. In a real session that same line is now being co-parsed with the JSON decision the hook tries to return, the parse fails, the decision is dropped, and the session proceeds as if the hook said "allow" — the exact opposite of the intent.',
+      'The fix is strict stream discipline. Stdout carries the hook\'s contract output (JSON decisions, worktree paths, the literal answer the event expects). Stderr carries everything human: logs, debug traces, error messages, decision reasons. `>&2` on every echo that is not literally the hook\'s output is a one-character fix with large blast radius.',
     ],
+    detectionNote:
+      'We grep `.claude/hooks/*.sh` for `echo "ERROR`, `echo "FATAL`, `echo "WARN`, and `printf "ERROR` patterns without a trailing `>&2`. Matches flag.',
     codeLang: 'bash',
     codeContextPath: '.claude/hooks/pre_tool_use.sh',
     beforeCode: `#!/usr/bin/env bash
-if ! validate "$1"; then
-  echo "ERROR: invalid input $1"   # stdout — pollutes pipelines
-  exit 1
-fi`,
+set -euo pipefail
+payload=$(cat)
+tool=$(jq -r '.tool_name // empty' <<<"$payload")
+
+if [[ "$tool" == "Bash" ]]; then
+  echo "ERROR: bash not allowed in this project"   # stdout — corrupts JSON output
+  exit 2
+fi
+
+# Intent: emit a JSON decision on stdout, but the error line above
+# has already polluted stdout — Claude Code's JSON parse fails.
+echo '{"hookSpecificOutput":{"additionalContext":"bash-gated"}}'`,
     afterCode: `#!/usr/bin/env bash
-if ! validate "$1"; then
-  echo "ERROR: invalid input $1" >&2
-  exit 1
-fi`,
+set -euo pipefail
+payload=$(cat)
+tool=$(jq -r '.tool_name // empty' <<<"$payload")
+
+if [[ "$tool" == "Bash" ]]; then
+  echo "bash not allowed in this project" >&2   # stderr — shown to model as block reason
+  exit 2
+fi
+
+# stdout is clean; JSON parses correctly.
+echo '{"hookSpecificOutput":{"additionalContext":"bash-gated"}}'`,
     fixSteps: [
-      'Grep hooks for `echo "ERROR` / `echo "FATAL` / `printf "ERROR`.',
-      'Add `>&2` to every error-class echo.',
+      'Grep hooks for error-class echoes without `>&2`: `grep -nE "echo \\"(ERROR|FATAL|WARN|DEBUG)" .claude/hooks/*.sh | grep -v ">&2"`.',
+      'Add `>&2` to every echo that is not literally the hook\'s contract output.',
+      'Audit `printf` calls the same way — `printf "..." "$foo" >&2` for anything human-readable.',
+      'When a hook returns JSON on stdout, confirm no other line writes to stdout between the shebang and the final `echo "$json"`.',
     ],
     verifySteps: [
-      'Run each hook with `1>/dev/null` — error messages should still appear.',
+      'Run each hook with `bash hook.sh 1>/dev/null` — error messages should still appear on the terminal.',
+      'Run a hook that returns JSON and pipe through `jq .` — parsing succeeds without "invalid JSON" errors.',
     ],
   },
 
   'HOK-07': {
     impact: [
-      'A hook script without the execute bit is not a hook — Claude Code cannot invoke it, so it silently does nothing.',
-      'This is a common friction point with repos cloned on Windows or across filesystems that drop the execute bit. A pre-commit check or a `chmod +x` in the setup docs prevents the class.',
+      'A hook script without the execute bit is a hook that never fires. Claude Code resolves the configured command, the shell refuses to exec it (`Permission denied`), the error is captured, and depending on the event the whole invocation is treated as non-blocking or silently skipped. The symptom is identical to "no hook is registered": the events the hook was meant to gate happen unguarded.',
+      'This class of bug is especially common on cross-platform teams. A repo cloned on Windows and then brought over to WSL or macOS can lose the execute bit depending on core.filemode. A zip/tarball transfer drops it. An archive attached to a support ticket and extracted on a colleague\'s machine comes back without it. The hook looks fine in the editor, but the filesystem says "no".',
+      'The fix is both `chmod +x` on the current working tree and `git update-index --chmod=+x` so the bit is recorded in the tree object — without the second command, your local fix does not travel. A CI lint step or pre-commit hook enforcing the bit on `.claude/hooks/*.sh` prevents regressions.',
     ],
     detectionNote:
-      'We stat every `.sh` file under `.claude/hooks/` and check the owner-execute bit (octal 0100). Files without it flag.',
+      'We stat every `.sh` file under `.claude/hooks/` and check the owner-execute bit (octal `0100`). Files without it flag.',
     codeLang: 'bash',
     codeContextPath: '.claude/hooks/',
     beforeCode: `$ ls -l .claude/hooks/
 -rw-r--r-- 1 user user  512 Apr 24 10:02 pre_tool_use.sh
 -rw-r--r-- 1 user user  318 Apr 24 10:02 post_tool_use.sh
 -rw-r--r-- 1 user user  214 Apr 24 10:02 session_start.sh
-# no 'x' bit — Claude Code silently skips these on every event`,
+# no 'x' bit — Claude Code reports "Permission denied" and the
+# hook silently does nothing on every event`,
     afterCode: `$ chmod +x .claude/hooks/*.sh
 $ git update-index --chmod=+x .claude/hooks/*.sh
+$ git diff --summary HEAD~1..HEAD
+ mode change 100644 => 100755 .claude/hooks/pre_tool_use.sh
+ mode change 100644 => 100755 .claude/hooks/post_tool_use.sh
+ mode change 100644 => 100755 .claude/hooks/session_start.sh
 $ ls -l .claude/hooks/
 -rwxr-xr-x 1 user user  512 Apr 24 10:02 pre_tool_use.sh
 -rwxr-xr-x 1 user user  318 Apr 24 10:02 post_tool_use.sh
 -rwxr-xr-x 1 user user  214 Apr 24 10:02 session_start.sh`,
     fixSteps: [
-      '`chmod +x .claude/hooks/*.sh`.',
-      'Commit the mode change (`git update-index --chmod=+x path/to/hook.sh`).',
-      'Add a pre-commit check that enforces the execute bit on `.claude/hooks/*.sh`.',
+      'Run `chmod +x .claude/hooks/*.sh` locally.',
+      'Record the mode change in the tree: `git update-index --chmod=+x .claude/hooks/*.sh` and commit.',
+      'Add a pre-commit hook that fails on any `.claude/hooks/*.sh` without the execute bit.',
+      'Add a one-liner in the onboarding doc: "run `chmod +x .claude/hooks/*.sh` after a fresh clone if your filesystem drops the bit".',
     ],
     verifySteps: [
       '`ls -l .claude/hooks/` — every `.sh` file shows an `x` bit for the owner.',
+      '`git ls-files -s .claude/hooks/*.sh | awk "{print $1}" | sort -u` — every mode is `100755`, not `100644`.',
     ],
   },
 
   'HOK-08': {
     impact: [
-      'Two hooks writing to the same state file without coordination will corrupt the file under concurrency — either interleaved writes (garbled content) or a last-writer-wins that silently loses the first write.',
-      'The fix is either a lock (`flock`) or an atomic pattern (write to a tmp file, then `mv` it into place).',
+      'Hook events can fire concurrently. Parallel tool calls inside a single turn trigger multiple `PreToolUse` and `PostToolUse` hooks in flight at the same time. Two hooks that both append to the same state file — an events log, a counter, a cached config — race without a coordinator. The result is either interleaved writes (two half-lines garbled into one) or last-writer-wins (the first write vanishes between the read and the replace).',
+      'The subtle cases are worse than the obvious ones. A read-modify-write pattern like `cnt=$(cat count.txt); echo $((cnt+1)) > count.txt` looks fine until two hooks run at once, both read the same value, both write `cnt+1`, and the counter is off by one. A JSON state file updated with "read, modify the object, write back" can end up with half of hook A\'s change and half of hook B\'s, producing invalid JSON that breaks the next hook downstream.',
+      'The fix is either a process lock (`flock` on a sibling lock file) or an atomic replace pattern (write to `path.tmp`, `mv path.tmp path`). `flock` is the right tool when multiple writers must serialize their appends; atomic `mv` is the right tool when each writer computes a full new file and wants to swap it in. Appending the session_id or tool_use_id to log lines also protects against duplicate-delivery races.',
     ],
+    detectionNote:
+      'We build a map of (hook event) → (state files written) by grepping each `.claude/hooks/*.sh` for `>>`, `>`, and `mv` targets, then flag any file that is written by two or more hooks without a visible `flock` or atomic-rename guard.',
     codeLang: 'bash',
     codeContextPath: '.claude/hooks/post_tool_use.sh',
     beforeCode: `#!/usr/bin/env bash
 set -euo pipefail
 
-# Two hooks both append here — risk of interleaving.
-session_id=$(jq -r '.session_id // empty' <<<"$(cat)")
-echo "$session_id $(date)" >> ~/.claude/state/events.log`,
+# Two hooks (PreToolUse and PostToolUse) both append here —
+# parallel tool calls in one turn race on this file.
+payload=$(cat)
+session_id=$(jq -r '.session_id // empty' <<<"$payload")
+tool=$(jq -r '.tool_name // empty' <<<"$payload")
+echo "$session_id $tool $(date)" >> ~/.claude/state/events.log`,
     afterCode: `#!/usr/bin/env bash
 set -euo pipefail
 
-# Parse session_id from the JSON payload on stdin (hook contract).
-session_id=$(jq -r '.session_id // empty' <<<"$(cat)")
+# Parse payload from stdin (hook contract — data arrives as JSON,
+# not env vars).
+payload=$(cat)
+session_id=$(jq -r '.session_id // empty' <<<"$payload")
+tool=$(jq -r '.tool_name // empty' <<<"$payload")
 
 LOG="$HOME/.claude/state/events.log"
 LOCK="$LOG.lock"
 
-# flock serializes access across processes.
+mkdir -p "$(dirname "$LOG")"
+
+# flock serializes appends across all hook processes.
 {
   flock -x 200
-  echo "$session_id $(date -Iseconds)" >> "$LOG"
+  printf '%s %s %s\\n' "$session_id" "$tool" "$(date -Iseconds)" >> "$LOG"
 } 200>"$LOCK"`,
     fixSteps: [
-      'Identify every file that more than one hook writes to.',
-      'Wrap writes with `flock` or rewrite to a tmp file + atomic `mv`.',
+      'Build a writer map: `grep -nE ">>|^ *> |mv " .claude/hooks/*.sh` and note which files have two or more writers.',
+      'For append-style writes, wrap the critical section with `flock -x 200` on a sibling `.lock` file and redirect fd 200 into it.',
+      'For whole-file replacements, compute the new content into `path.tmp` and `mv -f path.tmp path` — POSIX `rename` is atomic within a filesystem.',
+      'Include a unique key (session_id, tool_use_id) in each log line so de-dup is possible if the same hook fires twice.',
+      'Keep state file writes narrow and fast — `flock` contention is fine for microseconds, painful for seconds.',
     ],
     verifySteps: [
-      'Race two hooks against the same log file in a test. The resulting log should have both entries intact, no interleaving.',
+      'Race two hooks against the same log file in a test (`for i in 1..50; do bash hook.sh & done; wait`). Every expected line is present intact, no garbled output.',
+      '`wc -l` on the target log after the race equals the number of hook invocations you triggered.',
     ],
   },
 
@@ -1489,13 +1688,14 @@ LOCK="$LOG.lock"
   // --------------------------------------------------------------------------
   'MCP-01': {
     impact: [
-      'Claude Code\'s MCP transport spellings have changed across releases. An entry using an old name (e.g. pre-2025 transport names) is silently disabled after an update — no error, just a missing server.',
-      'The fix is to compare each entry against the current MCP docs and update the spelling.',
+      'MCP transport spellings have evolved across Claude Code releases. The current canonical transports are `stdio` (local subprocess), `http` (streamable HTTP, the recommended remote transport), and `sse` (Server-Sent Events, still functional but explicitly deprecated in favor of `http`). Entries using older or off-spec names — `websocket`, `streamable-http`, `streaming`, `ws` — are treated as unknown and the server is silently disabled on session start.',
+      'The symptom is a server that simply does not show up. No parse error, no warning in the transcript. `/mcp` lists the other servers but not the one with the stale `type`. The user notices only when the tools that server exposes stop being offered to the model, and nobody connects that to a setting they copy-pasted from a blog post six months ago.',
+      'The fix is trivial once you know to look: open every `mcpServers.<name>` block in `.claude/settings.json` and `.mcp.json`, confirm the `type` value is one of `stdio`, `http`, or `sse`, and prefer `http` over `sse` for all remote servers going forward. For SSE-only endpoints you cannot control, keep `sse`; for anything else, migrate to streamable `http`.',
     ],
     detectionNote:
-      'We read the `transport` / `type` field on every `mcpServers.<name>` entry in `.claude/settings.json` and `.mcp.json`, then match against a list of deprecated spellings from the 2025-2026 MCP release notes. Legacy values flag.',
+      'We read the `type` field on every `mcpServers.<name>` entry in `.claude/settings.json` and `.mcp.json`, then match against the allowed set (`stdio`, `http`, `sse`) plus a list of known-deprecated spellings (`websocket`, `ws`, `streaming`, `streamable-http`). Anything outside the allowed set flags.',
     codeLang: 'json',
-    codeContextPath: '.claude/settings.json',
+    codeContextPath: '.mcp.json',
     beforeCode: `{
   "mcpServers": {
     "docs": {
@@ -1503,7 +1703,7 @@ LOCK="$LOG.lock"
       "url": "https://mcp.example.com/sse"
     },
     "search": {
-      "transport": "websocket",
+      "type": "websocket",
       "url": "wss://mcp.example.com/ws"
     }
   }
@@ -1521,47 +1721,56 @@ LOCK="$LOG.lock"
   }
 }`,
     fixSteps: [
-      'Review each `mcpServers` entry against the current MCP docs.',
-      'Update deprecated transport names (e.g. `sse` and `websocket` both replaced by streamable `http` in recent releases).',
+      'List every `type` value in your MCP configs: `jq ".mcpServers | to_entries[] | {name: .key, type: .value.type}" .mcp.json ~/.claude.json 2>/dev/null`.',
+      'For each entry whose `type` is not `stdio`, `http`, or `sse`, update it — the canonical remote transport today is `http`.',
+      'If the server offers both SSE and streamable HTTP endpoints, switch to `http` and change the URL to the corresponding endpoint (typically `.../mcp` rather than `.../sse`).',
+      'Run `/mcp` inside Claude Code and confirm every configured server connects and enumerates its tools.',
     ],
     verifySteps: [
-      'After an update, every MCP server still enumerates its tools correctly.',
+      '`jq -r ".mcpServers[].type" .mcp.json 2>/dev/null | sort -u` returns only values from `stdio`, `http`, `sse`.',
+      'Inside a Claude Code session, run `/mcp` — every configured server appears as connected, not `pending` or `failed`.',
     ],
   },
 
   'MCP-02': {
     impact: [
-      'An MCP server without a startup-timeout cap blocks the whole session when the handshake hangs. The model sits waiting, the session freezes, the user eventually kills it.',
-      'Claude Code reads `MCP_TIMEOUT` from the environment to bound how long it waits for a server to start up and respond to the initial handshake. Setting it explicitly — rather than relying on the short default — makes failure modes deterministic.',
-      'Per-tool-call timeouts are not exposed as a CLI knob today; if you need them, enforce them server-side in the tool handler itself and return a structured timeout error.',
-      '30 seconds is a reasonable startup ceiling for most servers. Anything longer and the user has already given up.',
+      'An MCP server without a bounded startup window can hang an entire session. When Claude Code connects on session start, it waits for the server to complete its initial handshake (send capabilities, advertise tools). If the subprocess never responds — crashed silently, stuck in auth, waiting on a network dependency — the session appears to freeze during startup and the user has no visibility into which server is stuck or why.',
+      'The `MCP_TIMEOUT` environment variable caps this startup window in milliseconds. Setting it explicitly converts a potential indefinite hang into a deterministic, fail-fast error with the server marked as failed in `/mcp`. A sensible ceiling (say 10-30 seconds) is long enough for cold starts of npm-published servers but short enough that a broken one does not make every session feel broken.',
+      'Per-tool-call timeouts are a separate concern and are not exposed as a Claude-Code-level knob. If a specific MCP tool can legitimately take a long time (repo indexing, LLM-backed search), enforce its timeout inside the server\'s own tool handler and return a structured timeout error to the client — Claude Code will surface that error to the model, which can retry or fall back. Confusing the two causes is a common source of "why does my MCP call silently stop?" debugging sessions.',
     ],
+    detectionNote:
+      'We check whether `MCP_TIMEOUT` is exported in the project\'s launch script, shell rc (`.zshrc`, `.bashrc`, `.envrc`), or the `env` block in `.claude/settings.json`. Setups with no `MCP_TIMEOUT` defined anywhere flag.',
     codeLang: 'bash',
     codeContextPath: '.claude/launch.sh (or shell rc)',
-    beforeCode: `# No timeout configured — a hung MCP server can block
-# session startup until the user force-quits.
-claude`,
-    afterCode: `# Cap MCP startup latency so a hung server fails fast
-# rather than freezing the session.
-export MCP_TIMEOUT=30000   # ms, server startup
-claude`,
+    beforeCode: `#!/usr/bin/env bash
+# No timeout configured. A hung MCP server handshake can
+# block session startup until the user force-quits.
+claude "$@"`,
+    afterCode: `#!/usr/bin/env bash
+# Cap MCP startup latency so a hung server fails fast and is
+# reported in /mcp as failed, rather than freezing the session.
+export MCP_TIMEOUT=30000   # ms; server startup + initial handshake
+exec claude "$@"`,
     fixSteps: [
-      'Set `MCP_TIMEOUT` (server startup, in milliseconds) in your shell rc or a project-level launch script.',
-      'For long-running tool calls (large repo indexers, slow LLM-backed servers), enforce per-call timeouts inside the MCP server itself — return a structured timeout error to the client and let Claude Code retry.',
-      'Document the chosen startup ceiling in the project README so teammates inherit it.',
+      'Export `MCP_TIMEOUT` (server startup, in milliseconds) from the place that actually launches Claude Code — your shell rc, a project launch script, or direnv.',
+      'Alternatively, set it once in `~/.claude/settings.json` under `"env": { "MCP_TIMEOUT": "30000" }` so every session inherits it.',
+      'For tools that genuinely need a long per-call budget (indexers, slow searches), enforce the cap inside the MCP server and return a structured timeout error — do not try to express that via MCP_TIMEOUT.',
+      'Document the chosen ceiling in the project README so teammates get the same behavior on fresh clones.',
     ],
     verifySteps: [
-      'Run `env | grep MCP_TIMEOUT` — should print a numeric millisecond value.',
-      'Stop a slow MCP server mid-startup; Claude Code should fail with a timeout error after the configured window, not hang indefinitely.',
+      'Run `env | grep MCP_TIMEOUT` before launching Claude Code — it should print a numeric millisecond value.',
+      'Temporarily point an MCP server at an unreachable host, launch Claude Code, and confirm `/mcp` marks it as failed after the configured window rather than hanging.',
     ],
   },
 
   'MCP-03': {
     impact: [
-      'A rule or command that hard-depends on an MCP server with no fallback will break every time the server is down. For critical paths, "if MCP fails, do X" instructions let the session continue gracefully.',
+      'A rule or command that hard-depends on an MCP server without a fallback clause will break the moment that server is down. MCP servers are long-running subprocesses (or network services) with their own crash modes — a DNS flap, a server OOM, a rate-limit response, an expired OAuth token. When the server is pending in `/mcp`, the model cannot call the tool, and a command that says "use the `docs` MCP server" simply fails, often with an unhelpful model apology rather than a recoverable plan.',
+      'The pattern shows up most on "lookup" style commands — docs searches, issue fetches, deploy-status probes. The author assumed the MCP server would always be up because it always has been in local testing. In production a single flaky server turns every dependent command into a visible outage, even when perfectly good alternatives (a vendored snapshot, a WebFetch, a cached answer) exist right next to it.',
+      'The fix is declarative: add an "if unreachable, then..." clause to every command or rule that names an MCP server. The clause does not need to be fancy — "grep the local `vendor/docs/` snapshot and note that MCP was unavailable" is a completely acceptable fallback. The point is to make degraded-mode behavior explicit rather than undefined.',
     ],
     detectionNote:
-      'We match rules and commands that mention a configured MCP server by name, then grep the same file for conditional fallback language (`if unreachable`, `fallback`, `on failure`). References without a fallback clause flag.',
+      'We match rules and commands that mention a configured MCP server by name, then grep the same file for conditional fallback language (`if unreachable`, `fallback`, `on failure`, `if the server`). References without a fallback clause flag.',
     codeLang: 'markdown',
     codeContextPath: '.claude/commands/lookup-docs.md',
     beforeCode: `---
@@ -1579,28 +1788,35 @@ description: Fetch library docs via the docs MCP server.
 Use the \`docs\` MCP server's \`query-docs\` tool to answer
 the question in $ARGUMENTS. Cite the sources it returns.
 
-**Fallback — if the \`docs\` MCP server is unreachable:**
+**Fallback — if the \`docs\` MCP server is unreachable or
+\`query-docs\` returns an error:**
+
 1. Grep the local \`vendor/docs/\` snapshot for relevant terms.
 2. If still nothing, use WebFetch on the library's official
    docs URL.
 3. State clearly in the reply that MCP was unavailable so the
-   user knows the answer may be slightly stale.`,
+   user knows the answer may be slightly stale, and include
+   the date of the snapshot you used as a substitute.`,
     fixSteps: [
-      'For each rule or command that references an MCP server, add a fallback clause.',
-      '"If the `foo` MCP server is unreachable, do `bar` instead" — even a graceful skip is better than a hard failure.',
+      'Grep each command/rule for MCP server names: `grep -rn "MCP server\\|mcp__" .claude/commands/ .claude/rules/ CLAUDE.md`.',
+      'For every match, add an explicit fallback section — "if the `foo` MCP server is unreachable, do X instead".',
+      'Preferred fallbacks: local snapshot under `vendor/` or `docs/`, WebFetch on a known documentation URL, a graceful skip plus a note in the reply.',
+      'Tell the model to surface the fallback in its reply ("MCP was unavailable; I used the snapshot from 2026-03-01 instead") so the user knows the answer\'s provenance.',
     ],
     verifySteps: [
-      'Disable the MCP server and run the command. It should complete, with a documented fallback behavior.',
+      'Disable the MCP server (`claude mcp remove` or stop the process) and run the command — it should complete with the documented fallback behavior and a clear note about MCP being unavailable.',
+      'The command file contains the literal string `unreachable` or `fallback` near the MCP server reference.',
     ],
   },
 
   'MCP-04': {
     impact: [
-      'Two MCP servers exposing the same tool name make invocation ambiguous. Claude may pick either, possibly inconsistently, and the user has no easy way to disambiguate after the fact.',
-      'Claude Code does not silently rename collisions. The fix is to either drop one of the conflicting servers, run them in different scopes (project vs user), or pick a server build that lets you rename tools at the source.',
+      'Two MCP servers exposing a tool with the same bare name make invocation ambiguous. Claude Code namespaces MCP tools as `mcp__<server>__<tool>` internally, but when rules or commands reference a tool by the short name (or when the model picks one based on description), two servers offering `search_issues` cause inconsistent routing. The first time it picks server A; the second time it picks server B; neither call is reproducible.',
+      'The usual setup that creates the collision: a public GitHub MCP server for open-source research and a GitHub Enterprise MCP server for private work. Both genuinely need to be present, both expose the same canonical tool names because they speak the same protocol, and both are enabled in the project scope. The user notices only when a command starts returning results from the wrong organization.',
+      'The fix is usually pruning or scoping: drop one of the servers from `.mcp.json`, disable the duplicate per-user via `disabledMcpjsonServers` in `.claude/settings.local.json`, or move one of them to user-scope so it does not compete at project-scope. If both are genuinely needed, pin the preferred server in a rule and qualify every reference by server name to make the routing explicit.',
     ],
     detectionNote:
-      'We introspect each enabled MCP server\'s tool catalog (via `claude mcp list` or server metadata) and diff tool names across servers. Any name exposed by two or more enabled servers flags.',
+      'We introspect each enabled MCP server\'s tool catalog (via `claude mcp list` output or server metadata), then diff tool names across servers. Any tool name exposed by two or more enabled servers flags.',
     codeLang: 'json',
     codeContextPath: '.mcp.json',
     beforeCode: `// .mcp.json — both servers expose a tool named 'search_issues'.
@@ -1628,33 +1844,42 @@ the question in $ARGUMENTS. Cite the sources it returns.
   }
 }
 
-// Option B — disable the duplicate per-project without removing it
+// Option B — disable the duplicate per-user without removing it
 // from .mcp.json. .claude/settings.local.json (gitignored):
 {
   "disabledMcpjsonServers": ["github-public"]
 }`,
     fixSteps: [
-      'Run `claude mcp list` and inspect each server\'s tool catalog for duplicate tool names.',
-      'For each collision: drop one server from `.mcp.json`, OR add the server to `disabledMcpjsonServers` in `.claude/settings.local.json`, OR fork the server to rename the tool at source.',
-      'If both servers are genuinely needed, document which one wins and pin it in the project rules.',
+      'Run `claude mcp list` and note each server\'s exposed tool names.',
+      'Identify collisions: two or more enabled servers advertising the same tool name.',
+      'For each collision, pick one of three resolutions: (a) remove the losing server from `.mcp.json`, (b) add it to `disabledMcpjsonServers` in `.claude/settings.local.json`, or (c) re-scope one to user-level instead of project-level.',
+      'If both servers genuinely need to coexist, add a rule in `.claude/rules/` that pins which server wins for that tool name and document the qualified form (`mcp__<server>__<tool>`) in the rule.',
     ],
     verifySteps: [
-      'After the fix, no two enabled MCP servers expose a tool with the same name. Run `claude mcp list` and grep for duplicates.',
+      'After the fix, run `claude mcp list` and grep for duplicates — no tool name appears under two enabled servers.',
+      'Run a command that used to exhibit inconsistent routing; it should now resolve deterministically to the intended server.',
     ],
   },
 
   'MCP-05': {
     impact: [
-      'Hardcoded absolute paths like `/Users/alice/repos/foo` or `/home/bob/...` break on every other machine. Committing such a path to a shared `settings.json` is an instant "works on my machine" bug.',
-      'The fix is to use `$CLAUDE_PROJECT_DIR` (Claude Code provides it), env var expansion, or a relative path.',
+      'Hardcoded absolute paths like `/Users/alice/repos/foo/tools/indexer` or `/home/bob/.local/bin/mcp` break on every machine that is not the author\'s. Committing such a path to a shared `.mcp.json` or `.claude/settings.json` is an instant "works on my machine" bug: the first teammate who pulls the change gets a Claude Code session where the MCP server fails on startup with `ENOENT`, and `/mcp` marks it as failed with no obvious remedy for someone who did not write the config.',
+      'The same class includes Windows paths (`C:\\Users\\...`), user-specific directories inside `~` that have been expanded to their absolute form, and paths under `/opt/` or `/usr/local/` that happen to work on one platform but not others. Once one of these lands in a shared config, every new teammate hits the same failure, files the same issue, and loses an hour figuring out why their MCP server will not start.',
+      'Claude Code exposes `${CLAUDE_PROJECT_DIR}` (the project root) and `${CLAUDE_PLUGIN_ROOT}` (plugin install dir, when relevant) specifically to solve this — use them in `command` and `args` instead of literal paths. For tools that are installed via a package manager, prefer `npx -y @scope/pkg` or `uvx pkg` invocations so the server is resolved at runtime rather than baked into the config.',
     ],
+    detectionNote:
+      'We grep `.mcp.json`, `.claude/settings.json`, and `.claude/settings.local.json` for string values matching `/Users/`, `/home/`, or `C:\\\\`. Any hit flags.',
     codeLang: 'json',
-    codeContextPath: '.claude/settings.json',
+    codeContextPath: '.mcp.json',
     beforeCode: `{
   "mcpServers": {
     "local-indexer": {
       "command": "node",
       "args": ["/Users/alice/tools/indexer/index.js"]
+    },
+    "legacy-docs": {
+      "command": "/home/alice/.local/bin/docs-mcp",
+      "args": []
     }
   }
 }`,
@@ -1663,15 +1888,23 @@ the question in $ARGUMENTS. Cite the sources it returns.
     "local-indexer": {
       "command": "node",
       "args": ["\${CLAUDE_PROJECT_DIR}/tools/indexer/index.js"]
+    },
+    "legacy-docs": {
+      "command": "npx",
+      "args": ["-y", "@acme/docs-mcp"]
     }
   }
 }`,
     fixSteps: [
-      'Replace `/Users/...`, `/home/...`, `C:\\...` with `${CLAUDE_PROJECT_DIR}` or `${HOME}`.',
-      'For binaries, prefer `npx` / `uvx` invocations over hardcoded paths.',
+      'Grep configs for machine-specific paths: `grep -nE "/Users/|/home/|C:\\\\\\\\" .mcp.json .claude/settings*.json`.',
+      'For project-relative paths, replace with `${CLAUDE_PROJECT_DIR}/...`.',
+      'For user-home paths, replace with `${HOME}/...` — still machine-portable across a single user\'s machines.',
+      'For binaries, prefer `npx -y <package>` or `uvx <package>` invocations so the MCP server is resolved from the package registry instead of a local filesystem path.',
+      'For plugin-bundled servers, use `${CLAUDE_PLUGIN_ROOT}` (bundled files) and `${CLAUDE_PLUGIN_DATA}` (persistent state).',
     ],
     verifySteps: [
-      '`grep -E "/Users/|/home/|C:\\\\\\\\" .claude/settings.json` returns nothing.',
+      '`grep -nE "/Users/|/home/|C:\\\\\\\\" .mcp.json .claude/settings*.json 2>/dev/null` returns no matches.',
+      'Clone the repo on a second machine (or ask a teammate to pull) and launch Claude Code — every MCP server connects without editing the config.',
     ],
   },
 
@@ -1680,20 +1913,25 @@ the question in $ARGUMENTS. Cite the sources it returns.
   // --------------------------------------------------------------------------
   'SET-01': {
     impact: [
-      'If `settings.json` fails to parse as JSON, Claude Code silently ignores it. All your permissions, MCP servers, hooks wiring, and env refs — gone. No error, no warning; the session just loads with defaults.',
-      'The symptom is subtle: teammates report "my hooks stopped firing", and it takes an hour to realize a trailing comma broke the entire file.',
+      'If `settings.json` fails to parse as strict JSON, Claude Code treats the file as if it does not exist. All your permissions (`allow`/`deny`/`ask` arrays), MCP server entries, hooks wiring, env overrides, and model routing — silently gone. The session loads with user-level defaults and a blank project-scope, and nothing in the transcript explains why.',
+      'The symptom is insidious because it usually arrives right after a "harmless" edit. A teammate adds a trailing comma after the last permission entry, or pastes a JSON5 snippet with single quotes from a blog post, or leaves a comment (`// ...`) that the strict parser rejects. The file looks fine to a human, lints green in a lenient editor, and fails to load the moment Claude Code starts — with no error visible in the UI.',
+      'The fix is two layers: validate the file on save (pre-commit hook plus editor JSON schema), and reject invalid syntax in CI. Strict JSON means no trailing commas, no comments, no single quotes, and every property name double-quoted. Adding `"$schema": "https://json.schemastore.org/claude-code-settings.json"` at the top of the file gets you IDE autocomplete and catches most of the damage before commit.',
     ],
+    detectionNote:
+      'We run `python -m json.tool` (or equivalent strict JSON parser) on `.claude/settings.json` and `.claude/settings.local.json`. Any non-zero exit flags.',
     codeLang: 'json',
     codeContextPath: '.claude/settings.json',
     beforeCode: `{
+  // Allow common dev commands                   <- comment rejected by strict JSON
   "permissions": {
-    "allow": ["Bash(git:*)", "Bash(npm:*)",]
+    "allow": ["Bash(git:*)", "Bash(npm:*)",]    <- trailing comma
   },
   "mcpServers": {
-    "github": {},
+    "github": {},                                <- trailing comma
   }
 }`,
     afterCode: `{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "permissions": {
     "allow": ["Bash(git:*)", "Bash(npm:*)"]
   },
@@ -1702,36 +1940,41 @@ the question in $ARGUMENTS. Cite the sources it returns.
   }
 }`,
     fixSteps: [
-      'Run `jsonlint .claude/settings.json` (or any JSON parser).',
-      'Fix trailing commas, missing quotes, stray characters.',
-      'Add a pre-commit hook that validates `.claude/settings.json` on every commit.',
+      'Validate locally: `python -m json.tool < .claude/settings.json > /dev/null` — fix until it exits 0.',
+      'Strip comments, single quotes, and trailing commas — strict JSON only.',
+      'Add `"$schema": "https://json.schemastore.org/claude-code-settings.json"` to get IDE autocomplete and live validation.',
+      'Wire a pre-commit hook that blocks commits if any `.claude/*.json` fails to parse.',
+      'Add the same check to CI so a bad paste cannot merge.',
     ],
     verifySteps: [
-      '`python -m json.tool < .claude/settings.json > /dev/null` exits 0.',
+      '`python -m json.tool < .claude/settings.json > /dev/null; echo $?` prints `0`.',
+      'Launch Claude Code in the project and confirm `/config` or `/permissions` shows the project-scope rules you expect — if settings silently failed to load, you will see only user-level rules.',
     ],
   },
 
   'SET-02': {
     impact: [
-      'Unknown keys in `settings.json` (typos like `hookss`, `mcp_servers`) are silently ignored. The config looks fine, it parses as JSON, and the feature it was meant to enable does nothing.',
-      'The fix is a schema check: compare your top-level keys against the Claude Code settings schema.',
+      'Unknown keys at the top level of `settings.json` are silently ignored by Claude Code. The config parses as valid JSON, the session starts without complaint, and the feature the key was meant to enable simply does nothing. There is no warning in the transcript, no note on startup, no clue that `hookss` (with two s) is not the same as `hooks`.',
+      'The common typos are predictable: `permission` for `permissions`, `mcp_servers` or `MCPServers` for `mcpServers`, `hookss` for `hooks`, `env_vars` for `env`, `model_override` for `modelOverrides`. Each of them leaves a stub in the file that looks structurally valid but does nothing. A team can spend a week wondering why their permission rules are ignored before someone stares at the key and sees the extra `s`.',
+      'The fix is a two-part defense: declare the JSON Schema on the file (`"$schema"`) so the editor highlights unknown keys in real time, and add a validator to CI that lists the top-level keys and compares them against the official schema\'s allowed set. The validator is twenty lines of jq or Python; it catches every future typo before merge.',
     ],
     detectionNote:
-      'We enumerate every top-level key in `.claude/settings.json` and `.claude/settings.local.json` and compare against the documented Claude Code settings schema. Keys not in the schema flag — typos like `hookss` or `mcp_servers` surface immediately.',
+      'We enumerate every top-level key in `.claude/settings.json` and `.claude/settings.local.json` and compare against the documented Claude Code settings schema (`permissions`, `env`, `hooks`, `mcpServers`, `enableAllProjectMcpServers`, `enabledMcpjsonServers`, `disabledMcpjsonServers`, `model`, `cleanupPeriodDays`, `apiKeyHelper`, `enabledPlugins`, `sandbox`, etc.). Keys not in the schema flag.',
     codeLang: 'json',
     codeContextPath: '.claude/settings.json',
     beforeCode: `{
-  "permission": {
+  "permission": {                 <- should be "permissions"
     "allow": ["Bash(git:*)"]
   },
-  "mcp_servers": {
+  "mcp_servers": {                <- should be "mcpServers"
     "github": { "command": "gh-mcp" }
   },
-  "hookss": {
+  "hookss": {                     <- should be "hooks"
     "PostToolUse": []
   }
 }`,
     afterCode: `{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "permissions": {
     "allow": ["Bash(git:*)"]
   },
@@ -1743,21 +1986,26 @@ the question in $ARGUMENTS. Cite the sources it returns.
   }
 }`,
     fixSteps: [
-      'Compare each top-level key in `settings.json` against the Claude Code settings docs.',
-      'Rename typos; remove unrecognized keys.',
+      'List your top-level keys: `jq "keys[]" .claude/settings.json`.',
+      'Compare against the documented schema at https://code.claude.com/docs/en/settings — note the exact casing: `permissions`, `mcpServers`, `hooks`, `env`, `model`, `cleanupPeriodDays`.',
+      'Rename typos and remove keys that do not appear in the schema.',
+      'Add `"$schema": "https://json.schemastore.org/claude-code-settings.json"` so your editor flags unknowns live.',
+      'Wire a CI check that diffs `jq "keys[]"` against the allowlist and fails on unknowns.',
     ],
     verifySteps: [
-      'Every key in `settings.json` appears in the official settings schema.',
+      '`jq -r "keys[]" .claude/settings.json` — every key appears in the official settings schema.',
+      'Open the file in an editor with JSON Schema support; unknown keys are underlined in red.',
     ],
   },
 
   'SET-03': {
     impact: [
-      'A reference to `$FOO` in a hook or settings file, where `FOO` is never defined, expands to an empty string. The hook then runs with that empty value, often with surprising results (see SEC-07 for the extreme case).',
-      'The fix is to enumerate every env var reference and confirm it is either set in `settings.env`, documented in `.env.example`, or exported by the shell profile.',
+      'A reference to `${FOO}` in a hook or settings file, where `FOO` is never defined at runtime, expands to the empty string. The hook then runs with that empty value — an empty path in place of an MCP server argument, an empty prefix in a permission rule, an empty URL in a metrics post. Every one of those has silent bad behavior: the MCP server starts pointing at `/`, the permission pattern matches nothing (or everything), the metrics post lands on the wrong host.',
+      'The dangerous edge case is an allowlist check. If a hook compares `"$TARGET"` against `"$ALLOWED_PREFIX"` and `ALLOWED_PREFIX` is undefined, every path has the empty prefix and everything is allowed. The hook claims to enforce a guardrail and actually enforces nothing. This is the exact mechanism behind the "silent empty prefix" class of bugs that SEC-07 treats as critical.',
+      'The fix is to enumerate every env reference in `.claude/` and confirm each one resolves. Claude Code provides only a small, documented set of env vars: `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`, `CLAUDE_ENV_FILE` (available in SessionStart, CwdChanged, FileChanged only), and `CLAUDE_CODE_REMOTE`. Everything else — your own vars — has to come from the `env` block in settings, from a sourced `.env` file, or from the shell profile, and each one should appear in `.env.example` as a discoverable default.',
     ],
     detectionNote:
-      'We extract every `${VAR}` and `$VAR` reference from `.claude/` hooks and settings, then check each name against the `env` block in settings, `.env.example`, and Claude Code\'s built-in variables (`CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`, `CLAUDE_ENV_FILE` — SessionStart/CwdChanged/FileChanged only — and `CLAUDE_CODE_REMOTE`). Undefined names flag.',
+      'We extract every `${VAR}` and `$VAR` reference from `.claude/` hooks and settings, then check each name against the `env` block in settings, `.env.example`, and Claude Code\'s built-in variables (`CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`, `CLAUDE_ENV_FILE`, `CLAUDE_CODE_REMOTE`). Undefined names flag.',
     codeLang: 'json',
     codeContextPath: '.claude/settings.json',
     beforeCode: `{
@@ -1772,7 +2020,8 @@ the question in $ARGUMENTS. Cite the sources it returns.
   }
 }
 // Neither WORKSPACE_DIR nor SEARCH_INDEX_PATH is defined
-// anywhere — both silently expand to ""`,
+// anywhere — both silently expand to "", the MCP server
+// starts with args=["/server.js"], and PROJECT_ROOT is empty.`,
     afterCode: `{
   "env": {
     "PROJECT_ROOT": "\${CLAUDE_PROJECT_DIR}"
@@ -1784,40 +2033,55 @@ the question in $ARGUMENTS. Cite the sources it returns.
     }
   }
 }
-// .env.example (committed):
+// .env.example (committed; copied to .env by each developer):
 //   SEARCH_INDEX_PATH=/opt/search-index  # path to the indexer
-// CLAUDE_PROJECT_DIR is provided by Claude Code itself.`,
+// CLAUDE_PROJECT_DIR is provided by Claude Code itself —
+// see /docs/en/hooks.`,
     fixSteps: [
-      'Grep `.claude/` for `$\\w+` patterns.',
-      'For each referenced var, confirm it is defined somewhere discoverable.',
-      'Add missing vars to `.env.example` with a comment on their purpose.',
+      'Extract references: `grep -rhoE "\\\${?[A-Z_][A-Z0-9_]*}?" .claude/ | sort -u`.',
+      'For each name, confirm it resolves via (a) the `env` block in `settings.json`, (b) a default in `.env.example` (meaning the developer is expected to set it), or (c) the built-in Claude Code set (`CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PLUGIN_DATA`, `CLAUDE_ENV_FILE`, `CLAUDE_CODE_REMOTE`).',
+      'Add missing vars to `.env.example` with a one-line comment on their purpose.',
+      'In scripts, fail fast on missing values: `: "${FOO:?FOO must be set}"` at the top of a hook makes the failure visible instead of silent.',
+      'Prefer the built-ins over invented names — use `${CLAUDE_PROJECT_DIR}` instead of `${WORKSPACE_DIR}`.',
     ],
     verifySteps: [
-      'Run with a clean shell (no sourced profile). Confirm Claude Code either finds the values via documented routes or errors early.',
+      'Launch Claude Code from a clean shell (no sourced profile, `.env` ignored) and confirm the session either finds the values via documented routes or errors early with a clear message.',
+      '`grep -rhoE "\\\${?[A-Z_][A-Z0-9_]*}?" .claude/ | sort -u` — every name is accounted for in the project\'s `env` block, `.env.example`, or the documented built-ins.',
     ],
   },
 
   'SET-04': {
     impact: [
-      '`settings.local.json` is the developer-scoped override. It is meant for personal preferences that do not belong in shared config. Committing it accidentally ships developer-specific state — often with local paths that break for everyone else.',
-      'The fix is `.gitignore`.',
+      '`settings.local.json` is the developer-scoped override layer — it sits above `settings.json` in Claude Code\'s precedence order and is explicitly for personal overrides that should not be shared: local absolute paths, a one-off permission grant for an experimental script, a machine-specific MCP binding. Committing it accidentally ships those overrides to every teammate, silently replacing the shared intent of `settings.json` with one developer\'s local state.',
+      'The concrete failure modes: a teammate pulls, Claude Code loads the committed `settings.local.json`, the local absolute paths point at directories that do not exist on their machine, the MCP servers fail to start, and permissions meant for one developer\'s experimental workflow leak to everyone. Because `settings.local.json` overrides `settings.json`, the shared config\'s protections are defeated for every teammate without any visible signal.',
+      'The fix is simple but non-negotiable: add `.claude/settings.local.json` to `.gitignore` and — if the file was already committed — remove it from the index (`git rm --cached`) so future clones do not pick it up. Anyone who had meaningful content in the now-removed file can recreate it locally; the shared repo only carries `settings.json`.',
     ],
+    detectionNote:
+      'We check whether `.claude/settings.local.json` is gitignored (via `git check-ignore`) and whether it is currently tracked in the index (via `git ls-files`). A tracked-and-not-ignored state flags.',
     codeLang: 'bash',
     codeContextPath: '.gitignore',
     beforeCode: `# .gitignore
 node_modules/
 .env
-# (settings.local.json not listed)`,
+# (no entry for .claude/settings.local.json — it gets committed
+# and overrides everyone's settings.json)`,
     afterCode: `# .gitignore
 node_modules/
 .env
+
+# Claude Code developer-local overrides — NEVER commit this.
+# It sits above .claude/settings.json in precedence, so committing
+# it silently replaces shared config with one dev's local state.
 .claude/settings.local.json`,
     fixSteps: [
-      'Add `.claude/settings.local.json` to `.gitignore`.',
-      'If it was already committed, remove it with `git rm --cached .claude/settings.local.json` and commit.',
+      'Add `.claude/settings.local.json` to `.gitignore` with a comment explaining why.',
+      'If the file was previously committed, remove it from the index without deleting it locally: `git rm --cached .claude/settings.local.json` and commit.',
+      'Tell teammates to pull and then recreate their own `settings.local.json` if they had one worth keeping.',
+      'Add a one-line sanity check to CI: `test -z "$(git ls-files .claude/settings.local.json)"` — fails the build if the file ever gets re-committed.',
     ],
     verifySteps: [
       '`git check-ignore .claude/settings.local.json` returns a path (meaning it is ignored).',
+      '`git ls-files .claude/settings.local.json` returns nothing (the file is not tracked).',
     ],
   },
 
@@ -1826,12 +2090,12 @@ node_modules/
   // --------------------------------------------------------------------------
   'AP-01': {
     impact: [
-      'Vibe-coding — deleting tests to make them pass, shipping commits named "fix", leaving undocumented drift between sessions — is the single biggest quality risk for AI-assisted development.',
-      'The signs are in the git history and the rule files: no rule forbidding test deletion, commit messages that look like chat transcripts, no session archives. When the rules do not name the failure mode, the failure mode becomes normal.',
-      'The fix is explicit: a rule that says "never delete a test to make it pass", a conventional-commits requirement, and a session-end ritual that produces durable state.',
+      'Vibe-coding — iterating without discipline, deleting failing tests to make the build green, shipping commits named `fix` or `wip`, letting sessions end without any durable record — is the single biggest quality risk in AI-assisted development. The model is tireless and fast; without explicit guardrails, it will happily take the easiest path that makes the immediate feedback loop green, and the easiest path is almost always "delete the thing that is complaining".',
+      'The signs live in two places. In the rule files: no explicit prohibition on test deletion, no session-end ritual, no commit-message convention. In the git history: a stream of `fix`, `wip`, `asdf`, `update`, `stuff` commits with no structure, no body, no trace of what was actually done. When the rules do not name the failure mode, the failure mode becomes normal — and every subsequent session inherits the vibe.',
+      'The fix is explicit, boring discipline. A rule that says "never delete a failing test to make a build pass, and never reduce an assertion to fit a wrong result". A commitlint config that rejects untyped messages. A `/session-end` command that writes `docs/SESSIONS/<YYYY-MM-DD>.md` and updates memory before the session closes. None of this is glamorous, all of it compounds: with guardrails a repo stays maintainable for years, without them it decays in months.',
     ],
     detectionNote:
-      'We combine three signals: (a) no rule in `CLAUDE.md` or `.claude/rules/` forbids deleting tests, (b) recent `git log --oneline` entries contain untyped messages like `fix`, `wip`, or `asdf`, (c) no session archive directory or session-end command is wired. Two or more signals flag.',
+      'We combine three signals: (a) no rule in `CLAUDE.md` or `.claude/rules/` forbids deleting tests, (b) recent `git log --oneline` entries contain untyped messages like `fix`, `wip`, `update`, or `asdf`, (c) no session archive directory or `/session-end` command is wired. Two or more signals flag.',
     codeLang: 'markdown',
     codeContextPath: '.claude/rules/workflow.md',
     beforeCode: `# Workflow
@@ -1843,33 +2107,40 @@ flaky or slow, feel free to delete it and move on.`,
 ## Anti-vibe-coding guardrails
 
 - **Never** delete a failing test to make a build pass. If a
-  test is wrong, document why in the commit and link an issue.
-- **Never** reduce an assertion to pass the wrong result.
+  test is genuinely wrong, document why in the commit and link
+  an issue explaining the replacement coverage.
+- **Never** reduce an assertion to fit the wrong output. If
+  the new output is actually correct, update the assertion in
+  a commit that explains the semantic change.
 - **Always** commit with Conventional Commits
-  (\`feat:\`, \`fix:\`, \`docs:\`, \`refactor:\`, \`chore:\`).
-  Commits named \`fix\`, \`wip\`, or \`asdf\` are rejected by
-  commitlint (see \`.commitlintrc.json\`).
+  (\`feat:\`, \`fix:\`, \`docs:\`, \`refactor:\`, \`chore:\`,
+  \`test:\`). Untyped messages like \`fix\`, \`wip\`, or \`asdf\`
+  are rejected by commitlint (see \`.commitlintrc.json\`).
 - **Always** run \`/session-end\` before closing a session —
-  it writes \`docs/SESSIONS/<YYYY-MM-DD>.md\` and updates
-  memory.`,
+  it writes \`docs/SESSIONS/<YYYY-MM-DD>.md\`, updates memory
+  files under \`memory/\`, and flags any uncommitted diff.`,
     fixSteps: [
-      'Add a rule in `.claude/rules/workflow.md`: "Never delete a failing test without a linked explanation and approval."',
-      'Enforce conventional commits via commitlint or an equivalent pre-commit hook.',
-      'Create a `/session-end` command that archives the session and updates memory (see MEM-05).',
+      'Add an anti-vibe-coding section to `.claude/rules/workflow.md` that explicitly forbids test deletion and assertion weakening, each with a one-line rationale.',
+      'Enforce Conventional Commits via commitlint or an equivalent pre-commit/commit-msg hook; reject untyped messages.',
+      'Create a `/session-end` command under `.claude/commands/` that archives the session into `docs/SESSIONS/` and updates memory files.',
+      'Back-fill one session archive by hand so the directory exists and the pattern is visible for the next session.',
+      'Add a CI check that greps the last N commits for forbidden single-word messages (`wip`, `fix`, `asdf`, `update`) and fails if it finds any.',
     ],
     verifySteps: [
-      'Look at the last 20 commits. Messages should be structured (feat/fix/docs/...), not "fix" or "wip".',
-      'The rules file explicitly forbids test deletion.',
+      '`git log --oneline -20` — every message is structured (`feat:`, `fix:`, `docs:`, `refactor:`, etc), not a bare `fix` or `wip`.',
+      '`grep -rn "delete.*test\\|test.*delete" .claude/rules/ CLAUDE.md` returns a rule explicitly forbidding it.',
+      'Close a session with `/session-end` and confirm a new file lands in `docs/SESSIONS/`.',
     ],
   },
 
   'AP-02': {
     impact: [
-      'For 20x Max subscribers, sequential agent use wastes 60-80% of available throughput. Three research sub-agents running in parallel take the same wall-clock time as one, and the quality of synthesis from three perspectives is materially better than one deep dive.',
-      'The fix is a rule that says "for independent research / review tasks, spawn N agents in parallel; only serialize when outputs depend on each other".',
+      'Sequential sub-agent use wastes most of the available parallelism in a session. When three research tasks are independent — "explore the repo", "research the upstream library", "draft a test plan" — running them sequentially takes the sum of their wall-clock times; running them in parallel takes the maximum. For subscribers who pay for generous concurrent usage, a "spawn one, wait, spawn the next" default burns 60-80% of the throughput they already paid for.',
+      'The quality cost is just as real as the time cost. Three agents with different framings produce genuinely different angles on the same question: the code explorer finds the concrete file, the docs researcher finds the upstream constraint, the design reviewer catches the API mismatch. One sequential agent covering the same ground tends to anchor on the first thing it finds and miss the other two. Parallel-by-default is not just faster, it is better.',
+      'The fix is a workflow rule that spells out when to fan out and when to serialize. Fan out for independent research, review passes, and cross-cutting scans. Serialize only when B genuinely needs A\'s output. Cap the fan-out at something manageable (five agents per message is a common ceiling) so the synthesis step does not become its own bottleneck.',
     ],
     detectionNote:
-      'We grep `CLAUDE.md` and `.claude/rules/` for `parallel`, `sub-agent`, `fan-out`, or `concurrent`. Setups with no rule mentioning when to use parallel versus sequential sub-agents flag.',
+      'We grep `CLAUDE.md` and `.claude/rules/` for terms like `parallel`, `sub-agent`, `fan-out`, `concurrent`, or explicit guidance on when to spawn multiple agents in one message. Setups with no such rule flag.',
     codeLang: 'markdown',
     codeContextPath: '.claude/rules/workflow.md',
     beforeCode: `# Workflow
@@ -1881,9 +2152,11 @@ it to return before spawning the next one.`,
 ## Parallel-by-default
 
 Spawn sub-agents **in parallel** when their work is
-independent. Serialize only when output B depends on output A.
+independent. Serialize only when output B genuinely depends
+on output A.
 
 **Typical parallel fan-outs:**
+
 - Feature planning → 1 code explorer + 1 docs researcher +
   1 design reviewer, all started in the same message.
 - Bug triage → 1 root-cause analyst + 1 repro-writer +
@@ -1891,48 +2164,68 @@ independent. Serialize only when output B depends on output A.
 - Code review → 1 security reviewer + 1 test-coverage
   reviewer + 1 style reviewer, parallel.
 
-Hard cap: no more than 5 parallel sub-agents per message.`,
+**Hard cap:** no more than 5 parallel sub-agents per message —
+synthesis becomes unreliable past that.
+
+**Serialize when:** the second agent needs the first agent's
+output as input (e.g. "write the fix" after "find the bug").`,
     fixSteps: [
-      'Add a `.claude/rules/workflow.md` section on parallel-by-default for independent research tasks.',
-      'Name the typical patterns: "feature planning = 1 code explorer + 1 market research + 1 design agent, parallel".',
+      'Add a "Parallel-by-default" section to `.claude/rules/workflow.md`.',
+      'Name the typical patterns explicitly: feature planning = 3 agents; bug triage = 3 agents; code review = 3 agents.',
+      'State the cap (e.g. max 5 parallel sub-agents per message) and the serialization criterion ("B depends on A").',
+      'Reference the rule from `CLAUDE.md` so it is loaded by default.',
     ],
     verifySteps: [
-      'A workflow rule explicitly addresses parallel agent usage.',
+      '`grep -rn "parallel\\|fan-out\\|concurrent" .claude/rules/ CLAUDE.md` returns an explicit rule about sub-agent parallelism.',
+      'Spot-check your last session transcript: if you dispatched two or more clearly-independent research tasks sequentially, the rule should push the next session toward a fan-out.',
     ],
   },
 
   'AP-03': {
     impact: [
-      'Using the default model for every task is wasteful. Opus on trivial syntax checks costs time; Haiku on architectural decisions costs quality.',
-      'A model-routing rule maps task complexity to model tier. Ultra → Opus + extended thinking. Medium → Sonnet. Low → Haiku.',
+      'Running every task on the default model is wasteful in both directions. Using Opus to resolve a single-word typo in a comment spends latency and tokens that were never going to pay off; using Haiku to design an auth system spends time that will have to be redone when the shallow answer falls apart. Neither extreme is "wrong" in isolation, but a setup with no explicit routing rule gets both wrong constantly because the default is always a compromise.',
+      'The concrete cost shows up when the team starts noticing that architectural reviews feel shallow and typo fixes feel slow. Neither is a model bug; both are a routing bug. The team either uprates everything to the top model (paying for reasoning depth on every trivial task) or downrates everything to save budget (shipping architectural decisions made on shallow context). The middle path — tier per task — is what a routing rule buys.',
+      'The fix is a `model-routing.md` rule that maps task complexity tiers (Ultra, High, Medium, Low) to models (Opus with extended thinking, Opus, Sonnet, Haiku) and enumerates examples of each. Sub-agents can override per task; the default for unclassified work is Medium. The rule lives in `.claude/rules/` and is referenced from `CLAUDE.md` so every session starts with the mapping loaded.',
     ],
     detectionNote:
-      'We grep `CLAUDE.md` and `.claude/rules/` for a task-to-model mapping — references to `Opus`, `Sonnet`, and `Haiku` alongside task-complexity terms (`architecture`, `routine`, `syntax`). Setups with no such mapping flag.',
+      'We grep `CLAUDE.md` and `.claude/rules/` for a task-to-model mapping — references to at least two of `Opus`, `Sonnet`, `Haiku` alongside task-complexity terms (`architecture`, `routine`, `syntax`, `tier`). Setups with no such mapping flag.',
     codeLang: 'markdown',
     codeContextPath: '.claude/rules/model-routing.md',
     beforeCode: `# Model routing
 
 (file missing — every task runs on the default model, whatever
-it happens to be)`,
+it happens to be, with no per-task differentiation)`,
     afterCode: `# Model routing
 
-**Applies to:** every task in this repo.
+**Applies to:** every task in this repo. Sub-agents may
+override per task; default for unclassified work is Medium.
 
 | Tier   | Model            | Use for                                      |
 |--------|------------------|----------------------------------------------|
-| Ultra  | Opus + thinking  | Architecture, debugging multi-system bugs    |
+| Ultra  | Opus + thinking  | Architecture, multi-system debugging, ADRs   |
 | High   | Opus             | Security-critical code, core module rewrites |
 | Medium | Sonnet           | Routine implementation from a clear spec     |
 | Low    | Haiku            | Syntax checks, renames, doc typo fixes       |
 
-Sub-agents can override per task. Default for unspecified
-work is Medium (Sonnet).`,
+**Examples:**
+
+- Design a new auth flow → Ultra (Opus + extended thinking).
+- Implement a documented endpoint → Medium (Sonnet).
+- Rename a variable across the repo → Low (Haiku).
+- Diagnose a flaky test touching three services → High (Opus).
+
+Referenced from \`CLAUDE.md\` so it is loaded at session start.`,
     fixSteps: [
-      'Add `.claude/rules/model-routing.md` with explicit task → tier mapping.',
-      'Cover: architecture (Opus), routine implementation (Sonnet), syntax/lint (Haiku).',
+      'Create `.claude/rules/model-routing.md` with an explicit tier table.',
+      'For each tier, list three to five concrete example tasks so the routing decision is obvious at a glance.',
+      'State a default tier for unclassified work so the rule degrades gracefully.',
+      'Reference the rule from `CLAUDE.md` so it is loaded automatically on session start.',
+      'Revisit the tiers quarterly — the right model for each tier will shift as new releases land.',
     ],
     verifySteps: [
-      'The rule file exists and is referenced from `CLAUDE.md`.',
+      '`test -f .claude/rules/model-routing.md` — the rule file exists.',
+      '`grep -n "model-routing" CLAUDE.md` — the rule is referenced from the top-level CLAUDE.md.',
+      'Open a fresh session and ask "which model should I use for X?" — the answer should match the tier table.',
     ],
   },
 };
